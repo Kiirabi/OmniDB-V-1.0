@@ -240,17 +240,23 @@ var PGPlanNodes = function (records) {
 
 var PGPlan = React.createClass({
 
+    getDefaultZoomScale: function (props) {
+        var sourceProps = props || this.props;
+        return (sourceProps && sourceProps.initialZoomScale) ? sourceProps.initialZoomScale : 1;
+    },
+
     getInitialState: function () {
+        var defaultScale = this.getDefaultZoomScale(this.props);
         return {
             data: this.props.nodes,
             show_row_number: true,
             view: 'plain',
             subview: null,
             highlight: true,
-            zoom_scale: 1,
+            zoom_scale: defaultScale,
             viewport_size: {
-                width: 960,
-                height: 500
+                width: Math.round(960 * defaultScale),
+                height: Math.round(500 * defaultScale)
             }
         };
     },
@@ -327,7 +333,15 @@ var PGPlan = React.createClass({
     },
 
     componentWillReceiveProps: function (newprops) {
-        this.setState({ data: newprops.nodes });
+        var defaultScale = this.getDefaultZoomScale(newprops);
+        this.setState({
+            data: newprops.nodes,
+            zoom_scale: defaultScale,
+            viewport_size: {
+                width: Math.round(960 * defaultScale),
+                height: Math.round(500 * defaultScale)
+            }
+        });
     },
 
     collapseSwitch: function (record_idx) {
@@ -691,8 +705,11 @@ var PGPlan = React.createClass({
         var availWidth = Math.max(400, containerW - margin.left - 120);
         var availHeight = Math.max(300, containerH - margin.top - margin.bottom - 55);
 
-        var width = Math.max(availWidth, Math.max(1, maxDepth) * levelGap);
-        var height = Math.max(availHeight, Math.max(1, leafCount) * rowGap);
+        var baseAvailWidth = Math.max(320, Math.round(availWidth * Math.min(1, zoomScale)));
+        var baseAvailHeight = Math.max(220, Math.round(availHeight * Math.min(1, zoomScale)));
+
+        var width = Math.max(baseAvailWidth, Math.max(1, maxDepth) * levelGap);
+        var height = Math.max(baseAvailHeight, Math.max(1, leafCount) * rowGap);
 
         var i = 0;
 
@@ -820,8 +837,8 @@ var PGPlan = React.createClass({
                 return diagonal(d);
             });
 
-            var svgWidth = Math.max(availWidth + margin.left + 120, maxY + margin.left + margin.right);
-            var svgHeight = Math.max(availHeight + margin.top + margin.bottom, maxX + margin.top + margin.bottom + 40);
+            var svgWidth = Math.max(containerW - 20, maxY + margin.left + margin.right);
+            var svgHeight = Math.max(containerH - 45, maxX + margin.top + margin.bottom + 40);
 
             // Adjust viewport size according to the built tree
             d3.select(self.refs.treeMountPoint).selectAll("svg").attr("width", svgWidth).attr("height", svgHeight);

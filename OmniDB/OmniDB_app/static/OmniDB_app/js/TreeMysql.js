@@ -3491,7 +3491,8 @@ function getExplainReturnMysql(p_data) {
             if (resultset.length > 0) {
                 var planNodes = MySQLPlanNodes(resultset);
                 var mysqlPlan = React.createElement(PGPlan, {
-                    nodes: planNodes
+                    nodes: planNodes,
+                    initialZoomScale: 0.4
                 }, null);
                 ReactDOM.render(mysqlPlan, mountNode);
             } else {
