@@ -150,7 +150,7 @@ chmod 644 %{buildroot}/%{_etcdir}/%{_servicename}.conf
 EOF
 
 echo "[4/4] Building RPM package ..."
-rpmbuild -bb --clean "$RPM_TOP/SPECS/omnidb-server.spec"
+QA_RPATHS=0x003F rpmbuild -bb --clean "$RPM_TOP/SPECS/omnidb-server.spec"
 
 RPM_FILE="$RPM_TOP/RPMS/x86_64/omnidb-server-${VERSION}-1.custom.el7.x86_64.rpm"
 cp "$RPM_FILE" "$OUT_DIR/"
