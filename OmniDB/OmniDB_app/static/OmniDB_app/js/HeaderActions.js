@@ -46,7 +46,7 @@ var v_current_terminal_theme;
 $(function() {
 
 	var v_fileref = document.getElementById("ss_theme");
-  v_fileref.setAttribute("href", v_url_folder + '/static/OmniDB_app/css/themes/' + v_theme_type + '.css');
+  v_fileref.setAttribute("href", v_url_folder + '/static/OmniDB_app/css/themes/' + v_theme_type + '.css?v2.17.0.1');
 
 	var v_configTabControl = createTabControl('config_tabs',0,null);
 	v_configTabControl.selectTabIndex(0);
@@ -106,7 +106,7 @@ function changeTheme(p_option) {
 	var p_options = p_option.split('/');
 
 	if (parseInt(p_options[0])>=17) {
-		v_fileref.setAttribute("href", v_url_folder + '/static/OmniDB_app/css/themes/dark.css');
+		v_fileref.setAttribute("href", v_url_folder + '/static/OmniDB_app/css/themes/dark.css?v2.17.0.1');
 		v_theme_type = 'dark';
 	}
 	else {

@@ -3209,1045 +3209,820 @@ function mysqlTerminateBackend(p_row) {
 /// Retrieving Explain for MySQL.
 /// </summary>
 function getExplainMysql(p_mode) {
-    var v_editor = v_connTabControl.selectedTab.tag.tabControl.selectedTab.tag.editor;
+    var v_tag = v_connTabControl.selectedTab.tag.tabControl.selectedTab.tag;
+
+    if (!v_tag || !v_tag.div_explain) {
+        showAlert('The Explain feature is only available in the Query window, and charts cannot be displayed in the Console console.');
+        return;
+    }
+
+    var v_editor = v_tag.editor;
     var v_query = v_editor.getSelectedText();
     if (v_query.trim() == '') v_query = v_editor.getValue();
-    if (v_query.trim() == '') { showAlert('Please provide a string.'); return; }
+    if (v_query.trim() == '') {
+        showAlert('Please provide a string.');
+        return;
+    }
 
     if (p_mode == 0) {
-        v_query = 'EXPLAIN FORMAT=TREE ' + v_query; 
-    }
-    else if (p_mode == 1) {
-        v_query = 'EXPLAIN ANALYZE ' + v_query; 
+        v_query = 'EXPLAIN FORMAT=TREE ' + v_query;
+    } else if (p_mode == 1) {
+        v_query = 'EXPLAIN ANALYZE ' + v_query;
     }
 
     querySQL(0, true, v_query, getExplainReturnMysql, true);
 }
 
 /// <summary>
-/// Rendering the Explain Result 
+/// Node model for MySQL EXPLAIN FORMAT=TREE / EXPLAIN ANALYZE, matching PGPlan's data contract.
+/// </summary>
+var MySQLNodeExplain = function (rn, text) {
+    var self = this;
+    this.rn = rn;
+    this.text = text;
+    this.level = null;
+    this.parent_node = null;
+    this.kids = [];
+    this.cost = null;
+    this.exclusive_cost = null;
+    this.time = null;
+    this.loops = null;
+    this.inclusive_time = null;
+    this.exclusive_time = null;
+    this.subplan = false;
+    this.cte = false;
+    this.cte_id = null;
+    this.parent_cte = null;
+    this.never_executed = false;
+
+    // d3 related
+    this.name = rn;
+    this.value = 10;
+    this.parent = null;
+
+    this.parseRangeMetric = function (pattern, singleAsEndOnly) {
+        var match = self.text.match(pattern);
+        if (!match) return null;
+        var first = parseFloat(match[1]);
+        var second = match[2] !== undefined ? parseFloat(match[2]) : (singleAsEndOnly ? first : first);
+        if (isNaN(first) || isNaN(second)) return null;
+        if (match[2] === undefined && singleAsEndOnly) {
+            return [0, first];
+        }
+        return [first, second];
+    };
+
+    this.parseText = function () {
+        self.cost = self.parseRangeMetric(/cost=([0-9]+(?:\.[0-9]+)?)(?:\.\.([0-9]+(?:\.[0-9]+)?))?/, true);
+        self.exclusive_cost = self.cost ? self.cost[1] : null;
+        self.time = self.parseRangeMetric(/actual time=([0-9]+(?:\.[0-9]+)?)(?:\.\.([0-9]+(?:\.[0-9]+)?))?/, false);
+
+        var loopsMatch = self.text.match(/loops=([0-9]+)/);
+        if (loopsMatch) {
+            self.loops = parseInt(loopsMatch[1], 10);
+        } else if (self.time) {
+            self.loops = 1;
+        } else {
+            self.loops = null;
+        }
+
+        self.never_executed = /\(never executed\)/i.test(self.text) || (loopsMatch !== null && self.loops === 0);
+        self.inclusive_time = self.time ? self.time[1] * (self.loops !== null ? self.loops : 1) : null;
+        self.exclusive_time = self.inclusive_time;
+
+        self.collapsible = /^\s*->/.test(self.text);
+
+        var body = self.text.replace(/^\s*(?:->\s*)?/, '');
+        var detailsMatch = body.match(/(\s*\((?:cost=|actual time=|never executed)[\s\S]*)$/i);
+
+        if (detailsMatch && detailsMatch.index > 0) {
+            var desc = body.slice(0, detailsMatch.index).replace(/\s+$/, '');
+            self.node_description = (self.rn > 0 && self.collapsible ? ' ' : '') + desc + ' ';
+            self.node_details = detailsMatch[1].trim();
+        } else if (detailsMatch && detailsMatch.index === 0) {
+            self.node_description = null;
+            self.node_details = body.trim();
+        } else if (self.rn === 0 || self.collapsible) {
+            self.node_description = (self.rn > 0 && self.collapsible ? ' ' : '') + body.trim();
+            self.node_details = null;
+        } else {
+            self.node_description = null;
+            self.node_details = body.trim();
+        }
+
+        var cteMatch = self.text.match(/^\s*(?:->\s*)?Materialize\s+CTE\s+([^\s(]+)/i);
+        if (cteMatch) {
+            self.cte = true;
+            self.cte_id = cteMatch[1];
+            self.subplan = false;
+        }
+
+        if (self.rn === 0) {
+            self.node_level = 0;
+        } else {
+            var leadingSpaces = self.text.match(/^\s*/);
+            self.node_level = leadingSpaces ? leadingSpaces[0].length : 0;
+        }
+    };
+
+    this.setParent = function (parent_node) {
+        self.parent_node = parent_node;
+
+        if (parent_node != null) {
+            self.parent_node.addChild(self);
+            self.parent = parent_node.name;
+        } else {
+            self.parent = null;
+        }
+
+        if (parent_node != null && self.cost != null && parent_node.exclusive_cost != null) {
+            parent_node.deductCost(self.cost[1]);
+        }
+        if (parent_node != null && self.exclusive_time != null && parent_node.exclusive_time != null) {
+            parent_node.deductTime(self.inclusive_time);
+        }
+    };
+
+    this.addChild = function (node) {
+        self.kids.push(node);
+    };
+
+    this.deductCost = function (cost) {
+        if (self.exclusive_cost != null) {
+            self.exclusive_cost = self.exclusive_cost - cost;
+        }
+    };
+
+    this.deductTime = function (time) {
+        if (self.exclusive_time != null) {
+            self.exclusive_time = self.exclusive_time - time;
+        }
+    };
+
+    this.hideSwitchChildren = function (is_hidden) {
+        this.hidden = is_hidden;
+        if (this.kids) {
+            this.kids.forEach(function (item) {
+                item.hideSwitchChildren(is_hidden);
+            });
+        }
+    };
+
+    self.parseText();
+    return self;
+};
+
+var MySQLPlanNodes = function (records) {
+    var nodes = [];
+    var ctes = {};
+
+    var getParent = function (node) {
+        var ret = null;
+        for (var i = 0; i < nodes.length; i++) {
+            if (nodes[i].node_level < node.node_level) {
+                ret = nodes[i];
+            }
+        }
+        return ret;
+    };
+
+    records.forEach(function (record, rn) {
+        var lineText = Array.isArray(record) ? record[0] : record;
+        var node = new MySQLNodeExplain(rn, String(lineText));
+        var parent_node = getParent(node);
+        node.setParent(parent_node);
+        nodes.push(node);
+        if (node.cte && node.cte_id) {
+            ctes[node.cte_id] = node;
+        }
+    });
+
+    // Mark CTE scan/reference nodes without double-deducting parent cost/time
+    nodes.forEach(function (node) {
+        if (!node.cte && node.node_description) {
+            var scanMatch = node.node_description.match(/\b(?:Table\s+scan|CTE\s+Scan|Scan)\s+on\s+([^\s(]+)/i);
+            if (scanMatch && ctes[scanMatch[1]]) {
+                node.parent_cte = scanMatch[1];
+            }
+        }
+        if (node.exclusive_cost !== null && node.exclusive_cost < 0) {
+            node.exclusive_cost = 0;
+        }
+        if (node.exclusive_time !== null && node.exclusive_time < 0) {
+            node.exclusive_time = 0;
+        }
+    });
+
+    if (nodes.length === 0) {
+        return nodes;
+    }
+
+    var summary_record = nodes[0];
+    var total_cost = summary_record.cost ? summary_record.cost[1] : null;
+    var total_time = summary_record.inclusive_time;
+
+    if (!total_cost || total_cost <= 0) {
+        total_cost = 0;
+        nodes.forEach(function (n) {
+            if (n.cost && n.cost[1] > total_cost) total_cost = n.cost[1];
+        });
+        if (total_cost === 0) total_cost = null;
+    }
+    if (!total_time || total_time <= 0) {
+        total_time = 0;
+        nodes.forEach(function (n) {
+            if (n.inclusive_time && n.inclusive_time > total_time) total_time = n.inclusive_time;
+        });
+        if (total_time === 0) total_time = null;
+    }
+
+    var clampPct = function (val) {
+        if (val === null || isNaN(val)) return null;
+        if (val < 0) return 0;
+        if (val > 100) return 100;
+        return val;
+    };
+
+    nodes.forEach(function (node) {
+        node.inclusive_cost_percentage = (node.cost && total_cost) ? clampPct(node.cost[1] / total_cost * 100) : null;
+        node.cost_percentage = (node.exclusive_cost !== null && total_cost) ? clampPct(node.exclusive_cost / total_cost * 100) : null;
+        node.inclusive_time_percentage = (node.inclusive_time !== null && total_time) ? clampPct(node.inclusive_time / total_time * 100) : null;
+        node.time_percentage = (node.exclusive_time !== null && total_time) ? clampPct(node.exclusive_time / total_time * 100) : null;
+    });
+
+    return nodes;
+};
+
+/// <summary>
+/// Rendering the MySQL Explain result via PGPlan for native PG-parity UI.
 /// </summary>
 function getExplainReturnMysql(p_data) {
     v_connTabControl.selectedTab.tag.tabControl.selectedTab.tag.selectExplainTabFunc();
-    var v_div_explain = v_connTabControl.selectedTab.tag.tabControl.selectedTab.tag.div_explain;
+    var mountNode = v_connTabControl.selectedTab.tag.tabControl.selectedTab.tag.div_explain;
 
-    // --- 1. 外部容器配置 ---
-    if (v_div_explain) {
-        v_div_explain.style.backgroundColor = "#ffffff";
-        v_div_explain.style.height = "100%";        
-        v_div_explain.style.minHeight = "";           
-        v_div_explain.style.overflow = "hidden";    
-        v_div_explain.style.display = "flex";        
-        v_div_explain.style.flexDirection = "column"; 
-    }
+    if (mountNode) {
+        if (p_data.v_error) {
+            try { ReactDOM.unmountComponentAtNode(mountNode); } catch (e) {}
+            mountNode.innerHTML = '<div class="error_text">' + p_data.v_data.message + '</div>';
+        } else {
+            var rows = p_data.v_data.v_data;
+            var resultset = [];
 
-    // --- CSS 样式定义 (Local Scope) ---
-    var styles = `
-        /* 滚动视口 */
-        .mysql-vex-scope .explain-wrapper { 
-            background-color: #ffffff; 
-            flex: 1;                   
-            overflow: auto;           
-            /* 使用 UI 字体，非等宽字体 */
-            font-family: "Segoe UI", Roboto, Helvetica, Arial, sans-serif; 
-            font-size: 0.9em; 
-            padding: 0px; 
-            color: #000; 
-            width: 100%; 
-            box-sizing: border-box; 
-            display: flex;
-            flex-direction: column;
-        }
-
-        /* 每一行 */
-        .mysql-vex-scope .explain-row { 
-            display: flex; 
-            line-height: 1.8; 
-            background-color: transparent; 
-            white-space: pre;        
-            position: relative; 
-            margin-bottom: 0px; 
-            transition: background-color 0.1s; 
-            width: 100%;              
-            box-sizing: border-box;  
-        }
-        .mysql-vex-scope .explain-row:hover { outline: 1px solid #dbdbdb; z-index: 10; }
-        
-        /* 行号列：强制盒模型和宽度，确保与表头对齐 */
-        .mysql-vex-scope .row-idx { 
-            width: 2.5em; 
-            min-width: 2.5em; 
-            box-sizing: border-box;
-            color: #000; 
-            font-weight: normal; 
-            text-align: right; 
-            padding-right: 0.5em; 
-            margin-right: 0.5em; 
-            border-right: 1px solid transparent; 
-            user-select: none; 
-            z-index: 2; 
-            flex-shrink: 0; 
-        }
-
-        .mysql-vex-scope .row-content { flex: 1; z-index: 2; padding-right: 10px; display: flex; align-items: center; } 
-        
-        .mysql-vex-scope .keyword-op { color: #000; font-weight: normal; } 
-        .mysql-vex-scope .metric-info { color: #666; font-size: 0.9em; } 
-        
-        /* CTE 样式 */
-        .mysql-vex-scope .cte-row { 
-            font-weight: bold; 
-            border-bottom: 1px dashed #fadbd8; 
-            color: #e67e22 !important; 
-        }
-        .mysql-vex-scope .cte-row * {
-            color: #e67e22 !important; 
-        }
-    `;
-
-    var styleTag = document.createElement('style');
-    styleTag.innerHTML = styles;
-
-    if (p_data.v_error) {
-        v_div_explain.innerHTML = '<div class="error_text">' + p_data.v_data.message + '</div>';
-    } else {
-        v_div_explain.innerHTML = '';
-        v_div_explain.className = 'mysql-vex-scope';
-        v_div_explain.appendChild(styleTag);
-
-        var v_wrapper = document.createElement('div');
-        v_wrapper.className = 'explain-wrapper';
-
-        // Toolbar
-        var v_toolbar = document.createElement('div');
-        v_toolbar.className = 'vex-toolbar';
-        v_toolbar.style.width = '100%';
-        v_toolbar.innerHTML = `<div class="vex-action-btn" title="Text Format"><span class="glyphicon glyphicon-th-list"></span></div><div class="vex-action-btn" title="Visual Explain"><span class="glyphicon glyphicon-tree-deciduous"></span></div>`;
-        v_toolbar.querySelectorAll('.vex-action-btn')[1].onclick = function () { if (window.vexRequestJSON) window.vexRequestJSON(); };
-        v_wrapper.appendChild(v_toolbar);
-
-        var v_plan_container = document.createElement('div');
-        v_plan_container.style.cssText = "width: max-content; min-width: auto; display: flex; flex-direction: column; padding-right: 20px; box-sizing: border-box; margin: 0;";
-        v_wrapper.appendChild(v_plan_container);
-
-        var rows = p_data.v_data.v_data;
-
-        // --- Header 配置 (关键对齐部分) ---
-        var v_header = document.createElement('div');
-        v_header.style.cssText = 'position:relative;display:flex;align-items:center;margin-bottom:5px;padding-bottom:5px;border-bottom:none;width:100%;box-sizing:border-box;';
-        
-        var v_sharp = document.createElement('div');
-        // 这里必须完全模拟 .row-idx 的布局属性
-        v_sharp.style.cssText = `
-            width: 2.5em;
-            min-width: 2.5em;
-            box-sizing: border-box;
-            text-align: right;
-            padding-right: 0.5em;
-            margin-right: 0.5em;
-            flex-shrink: 0;
-            font-weight: 900;
-            color: #000;
-        `;
-        v_sharp.innerText = '#';
-        
-        var v_title = document.createElement('div');
-        // 标题字体与列表保持一致，字号加大
-        v_title.style.cssText = 'flex:1;text-align:center;font-weight:bold;font-size:1.2em;font-family:"Segoe UI", Roboto, Helvetica, Arial, sans-serif;';
-        v_title.innerText = 'QUERY PLAN';
-        
-        v_header.appendChild(v_sharp);
-        v_header.appendChild(v_title);
-        
-        v_plan_container.appendChild(v_header); 
-
-        function getMetricValue(line) {
-            var timeMatch = line.match(/actual time=[0-9\.]+\.\.([0-9\.]+)/);
-            if (timeMatch && timeMatch[1]) {
-                var loops = 1; var loopMatch = line.match(/loops=([0-9]+)/);
-                if (loopMatch) loops = parseInt(loopMatch[1]);
-                return parseFloat(timeMatch[1]) * loops;
-            }
-            var costM = line.match(/cost=[0-9\.]+\.\.([0-9\.]+)/) || line.match(/cost=([0-9\.]+)/);
-            if (costM) return parseFloat(costM[1]);
-            return 0;
-        }
-
-        var cleanRows = [];
-        var maxMetricValue = 0;
-
-        if (rows && rows.length > 0) {
-            for (var k = 0; k < rows.length; k++) {
-                var item = rows[k];
-                var textBlock = Array.isArray(item) ? item[0] : item;
-                if (typeof textBlock === 'string') {
-                    var splitLines = textBlock.split(/\r?\n/);
-                    for (var j = 0; j < splitLines.length; j++) {
-                        var line = splitLines[j];
-                        if (line.trim() !== "") {
-                            var indent = line.search(/\S|$/);
-                            var content = line.trim().replace(/^->\s?/, '');
-                            var val = getMetricValue(line);
-                            
-                            var isCTE = false;
-                            if (/^(Materialize\s+)?CTE\s+/i.test(content)) {
-                                indent = 0; 
-                                isCTE = true;
+            if (rows && rows.length > 0) {
+                for (var i = 0; i < rows.length; i++) {
+                    var item = rows[i];
+                    var textBlock = Array.isArray(item) ? item[0] : item;
+                    if (typeof textBlock === 'string') {
+                        var splitLines = textBlock.split(/\r?\n/);
+                        for (var j = 0; j < splitLines.length; j++) {
+                            if (splitLines[j].trim() !== '') {
+                                resultset.push([splitLines[j]]);
                             }
-
-                            if (val > maxMetricValue) maxMetricValue = val;
-                            cleanRows.push({ indent: indent, content: content, val: val, isCTE: isCTE });
+                        }
+                    } else if (textBlock !== null && textBlock !== undefined) {
+                        var strLine = String(textBlock);
+                        if (strLine.trim() !== '') {
+                            resultset.push([strLine]);
                         }
                     }
-                } else {
-                    cleanRows.push({ indent: 0, content: String(textBlock), val: 0, isCTE: false });
                 }
+            }
+
+            if (resultset.length > 0) {
+                var planNodes = MySQLPlanNodes(resultset);
+                var mysqlPlan = React.createElement(PGPlan, {
+                    nodes: planNodes,
+                    onVisualExplain: window.vexRequestJSON
+                }, null);
+                ReactDOM.render(mysqlPlan, mountNode);
+            } else {
+                try { ReactDOM.unmountComponentAtNode(mountNode); } catch (e) {}
+                mountNode.innerHTML = '<div class="query_info" style="padding: 10px;">No plan returned.</div>';
             }
         }
-
-        if (cleanRows.length > 0) {
-            function formatContent(text) {
-                var keywords = ["Sort", "Limit", "Aggregate", "Gather", "Join", "Scan", "Seek", "Filter", "Table", "Index", "Hash", "Nested", "Loop", "Merge", "Materialize", "Group"];
-                var regex = new RegExp("\\b(" + keywords.join("|") + ")\\b", "g");
-                text = text.replace(regex, '<span class="keyword-op">$1</span>');
-                text = text.replace(/(\(cost=.*?\))/g, '<span class="metric-info">$1</span>');
-                text = text.replace(/(actual time=.*?)\s/g, '<span class="metric-info">$1 </span>');
-                return text;
-            }
-
-            for (var i = 0; i < cleanRows.length; i++) {
-                var rowObj = cleanRows[i];
-                var nextRow = cleanRows[i + 1];
-                var hasChildren = nextRow && (nextRow.indent > rowObj.indent);
-
-                var v_rowDiv = document.createElement('div');
-                v_rowDiv.className = 'explain-row';
-                v_rowDiv.setAttribute('data-level', rowObj.indent);
-
-                if (i === 0) {
-                    v_rowDiv.style.backgroundColor = '#ffeaea';
-                    v_rowDiv.style.fontWeight = 'bold';
-                }
-
-                if (!rowObj.isCTE && maxMetricValue > 0 && rowObj.val > 0) {
-                    var ratio = rowObj.val / maxMetricValue;
-                    var deepStop = ratio * 3;
-                    if (deepStop < 0.5) deepStop = 0.5; if (deepStop > 3) deepStop = 3;
-                    var lightStop = ratio * 50;
-                    var deepColor = '#ff9090';
-                    var lightColor = '#ffeaea';
-                    var gradient = `linear-gradient(to right, ${deepColor} 0%, ${deepColor} ${deepStop}%, ${lightColor} ${deepStop}%, ${lightColor} ${lightStop}%, transparent ${lightStop}%)`;
-
-                    if (i === 0) v_rowDiv.style.background = `${gradient}, #ffeaea`;
-                    else v_rowDiv.style.background = gradient;
-                }
-
-                var v_idxSpan = document.createElement('div');
-                v_idxSpan.className = 'row-idx';
-                v_idxSpan.innerText = (i + 1);
-
-                var v_contentSpan = document.createElement('div');
-                v_contentSpan.className = 'row-content';
-                // 缩进修正：使用 0.5em，避免层级过深时太宽
-                v_contentSpan.style.paddingLeft = (rowObj.indent * 0.5) + 'em';
-
-                if (rowObj.isCTE) {
-                    v_rowDiv.classList.add('cte-row'); 
-                    if (i > 0) {
-                        v_rowDiv.style.marginTop = '15px'; 
-                        v_rowDiv.style.borderTop = '1px solid #f0f0f0';
-                        v_rowDiv.style.paddingTop = '5px';
-                    }
-                    v_contentSpan.innerHTML = rowObj.content; 
-                } else {
-                    var iconHtml = '';
-                    if (hasChildren) {
-                        iconHtml = `<span class="glyphicon glyphicon-circle-arrow-right vex-tree-arrow" onclick="window.vexToggleRow(this)"></span>`;
-                    } else {
-                        iconHtml = `<span class="vex-leaf-dot">•</span>`;
-                    }
-                    v_contentSpan.innerHTML = iconHtml + formatContent(rowObj.content);
-                }
-
-                v_rowDiv.appendChild(v_idxSpan);
-                v_rowDiv.appendChild(v_contentSpan);
-                v_plan_container.appendChild(v_rowDiv);
-            }
-        } else {
-            v_plan_container.innerHTML += '<div>No plan returned.</div>';
-        }
-
-        v_div_explain.appendChild(v_wrapper);
     }
 
     refreshHeights();
 }
 
 // =========================================================
-//  OmniDB MySQL Explain (Integrated: Universal Compact + Text View)
+//  OmniDB MySQL Visual Explain (Offline D3 v3 + Theme-Aware)
 // =========================================================
 
-(function() {
-    
-    // ---------------------------------------------------------
-    // 1. 定义将在 Iframe 内部运行的脚本 (通用解析 + 紧凑绘图)
-    // ---------------------------------------------------------
-    function iframeScript() {
-        
-        // --- A. 通用解析引擎 (兼容 5.7/8.0 & 兜底未知节点) ---
-        function normalizeMySQL(node) {
-            if (!node) return null;
-            if (typeof node !== 'object') return null;
+(function () {
+    function escapeHtml(str) {
+        return String(str)
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#39;');
+    }
 
-            // 0. 解包
-            if (node.query_block) return normalizeMySQL(node.query_block);
+    function normalizeMySQL(node) {
+        if (!node || typeof node !== 'object') return null;
 
-            // 初始化结果
-            let result = { 
-                "Node Type": "Unknown", 
-                "Plans": [], 
-                "Raw": node,
-                "IsCTE": false,
-                "Label": ""
-            };
-            
-            let handled = false;
+        if (node.query_block) return normalizeMySQL(node.query_block);
 
-            // --- 1. 已知包装器 (Sort, Group 等) ---
-            const wrappers = {
-                "ordering_operation": "Sort",
-                "grouping_operation": "Aggregate",
-                "duplicates_removal": "Distinct",
-                "windowing_operation": "Window Func"
-            };
-            
-            for (let key in wrappers) {
-                if (node[key]) {
-                    result["Node Type"] = wrappers[key];
-                    let child = normalizeMySQL(node[key]);
+        var result = {
+            "Node Type": "Unknown",
+            "Plans": [],
+            "Raw": node,
+            "IsCTE": false,
+            "Label": ""
+        };
+
+        var handled = false;
+
+        var wrappers = {
+            "ordering_operation": "Sort",
+            "grouping_operation": "Aggregate",
+            "duplicates_removal": "Distinct",
+            "windowing_operation": "Window Func"
+        };
+
+        for (var key in wrappers) {
+            if (Object.prototype.hasOwnProperty.call(wrappers, key) && node[key]) {
+                result["Node Type"] = wrappers[key];
+                var wrappedChild = normalizeMySQL(node[key]);
+                if (wrappedChild) result.Plans.push(wrappedChild);
+                handled = true;
+                break;
+            }
+        }
+
+        if (!handled) {
+            if (node.nested_loop) {
+                result["Node Type"] = "Nested Loop";
+                node.nested_loop.forEach(function (c) {
+                    var child = normalizeMySQL(c);
                     if (child) result.Plans.push(child);
-                    handled = true;
-                    break;
-                }
-            }
-
-            // --- 2. Joins (Nested Loop, Hash Join) ---
-            if (!handled) {
-                if (node.nested_loop) {
-                    result["Node Type"] = "Nested Loop";
-                    node.nested_loop.forEach(c => {
-                        let child = normalizeMySQL(c);
-                        if(child) result.Plans.push(child);
-                    });
-                    handled = true;
-                } else if (node.hash_join) {
-                    result["Node Type"] = "Hash Join";
-                    node.hash_join.forEach(c => {
-                        let child = normalizeMySQL(c);
-                        if(child) result.Plans.push(child);
-                    });
-                    handled = true;
-                }
-            }
-
-            // --- 3. Table Scans (叶子节点) ---
-            if (!handled && node.table) {
-                let t = node.table;
-                // 扫描类型检测
-                let scanType = "Scan";
-                if(t.access_type) {
-                     scanType = t.access_type === 'ALL' ? "Seq Scan" : 
-                                (t.access_type === 'ref' || t.access_type === 'eq_ref') ? "Index Scan" : 
-                                (t.access_type === 'range') ? "Index Range Scan" : `Scan (${t.access_type})`;
-                }
-                
-                // CTE 消费者检测
-                let isCteConsumer = false;
-                if (t.materialized_from_subquery) {
-                    scanType = "CTE Scan";
-                    isCteConsumer = true;
-                }
-
-                result["Node Type"] = scanType;
-                result["Relation Name"] = t.table_name || "<derived>";
-                result["Label"] = t.table_name ? `${scanType} on ${t.table_name}` : scanType;
-                
-                // Cost / Rows 信息 (兼容 5.7)
-                let cost = 0;
-                if(t.cost_info) {
-                    cost = (parseFloat(t.cost_info.eval_cost||0) + parseFloat(t.cost_info.read_cost||0));
-                }
-                result["Total Cost"] = cost.toFixed(2);
-                result["Plan Rows"] = t.rows_examined_per_scan || 0;
-
-                // --> 分支 1: 物化 CTE 定义 (橙色线源头)
-                if (isCteConsumer) {
-                    let cteDef = normalizeMySQL(t.materialized_from_subquery);
-                    if (cteDef) {
-                        cteDef["IsCTE"] = true;
-                        cteDef["Node Type"] = "Materialize CTE";
-                        cteDef["Label"] = t.table_name ? `Materialize <${t.table_name}>` : "Materialize CTE";
-                        result.Plans.push(cteDef);
-                    }
-                }
-                
-                // --> 分支 2: 关联子查询 (蓝色线源头)
-                if (t.attached_subqueries) {
-                    t.attached_subqueries.forEach(sq => {
-                        let sqNode = normalizeMySQL(sq);
-                        if(sqNode) {
-                            sqNode["IsSubPlan"] = true; 
-                            sqNode["Node Type"] = "SubPlan";
-                            sqNode["Label"] = "Subquery";
-                            result.Plans.push(sqNode);
-                        }
-                    });
-                }
-
+                });
+                handled = true;
+            } else if (node.hash_join) {
+                result["Node Type"] = "Hash Join";
+                node.hash_join.forEach(function (c) {
+                    var child = normalizeMySQL(c);
+                    if (child) result.Plans.push(child);
+                });
                 handled = true;
             }
+        }
 
-            // --- 4. 特殊情况: 独立物化 ---
-            if (!handled && node.materialized_from_subquery) {
-                 let cteDef = normalizeMySQL(node.materialized_from_subquery);
-                 if (cteDef) return cteDef; 
+        if (!handled && node.table) {
+            var t = node.table;
+            var scanType = "Scan";
+            if (t.access_type) {
+                scanType = t.access_type === 'ALL' ? "Seq Scan" :
+                    (t.access_type === 'ref' || t.access_type === 'eq_ref') ? "Index Scan" :
+                    (t.access_type === 'range') ? "Index Range Scan" : ("Scan (" + t.access_type + ")");
             }
 
-            // --- 5. 通用兜底 (Generic Fallback) ---
-            // 如果节点类型未知，遍历所有 Key 寻找可能的子节点
-            if (!handled) {
-                result["Node Type"] = "Generic Node"; 
-                
-                Object.keys(node).forEach(key => {
-                    // 跳过标量属性
-                    if (['cost_info', 'rows_examined_per_scan', 'filtered', 'using_index', 'possible_keys', 'key', 'key_length'].indexOf(key) !== -1) return;
-                    
-                    if (typeof node[key] === 'object' && node[key] !== null) {
-                        // 情况 A: 数组子节点
-                        if (Array.isArray(node[key])) {
-                            node[key].forEach(subNode => {
-                                let child = normalizeMySQL(subNode);
-                                if (child && (child.Plans.length > 0 || child["Node Type"] !== "Unknown")) {
-                                    if (result["Node Type"] === "Generic Node") result["Node Type"] = key; 
-                                    result.Plans.push(child);
-                                }
-                            });
-                        } 
-                        // 情况 B: 对象子节点
-                        else {
-                            let child = normalizeMySQL(node[key]);
+            var isCteConsumer = false;
+            if (t.materialized_from_subquery) {
+                scanType = "CTE Scan";
+                isCteConsumer = true;
+            }
+
+            result["Node Type"] = scanType;
+            result["Relation Name"] = t.table_name || "<derived>";
+            result["Label"] = t.table_name ? (scanType + " on " + t.table_name) : scanType;
+
+            var cost = 0;
+            if (t.cost_info) {
+                cost = parseFloat(t.cost_info.eval_cost || 0) + parseFloat(t.cost_info.read_cost || 0);
+            }
+            result["Total Cost"] = cost.toFixed(2);
+            result["Plan Rows"] = t.rows_examined_per_scan || 0;
+
+            if (isCteConsumer) {
+                var cteDef = normalizeMySQL(t.materialized_from_subquery);
+                if (cteDef) {
+                    cteDef["IsCTE"] = true;
+                    cteDef["Node Type"] = "Materialize CTE";
+                    cteDef["Label"] = t.table_name ? ("Materialize <" + t.table_name + ">") : "Materialize CTE";
+                    result.Plans.push(cteDef);
+                }
+            }
+
+            if (t.attached_subqueries) {
+                t.attached_subqueries.forEach(function (sq) {
+                    var sqNode = normalizeMySQL(sq);
+                    if (sqNode) {
+                        sqNode["IsSubPlan"] = true;
+                        sqNode["Node Type"] = "SubPlan";
+                        sqNode["Label"] = "Subquery";
+                        result.Plans.push(sqNode);
+                    }
+                });
+            }
+
+            handled = true;
+        }
+
+        if (!handled && node.materialized_from_subquery) {
+            var standaloneCte = normalizeMySQL(node.materialized_from_subquery);
+            if (standaloneCte) return standaloneCte;
+        }
+
+        if (!handled) {
+            result["Node Type"] = "Generic Node";
+            var skipKeys = ['cost_info', 'rows_examined_per_scan', 'filtered', 'using_index', 'possible_keys', 'key', 'key_length'];
+
+            Object.keys(node).forEach(function (k) {
+                if (skipKeys.indexOf(k) !== -1) return;
+                if (typeof node[k] === 'object' && node[k] !== null) {
+                    if (Array.isArray(node[k])) {
+                        node[k].forEach(function (subNode) {
+                            var child = normalizeMySQL(subNode);
                             if (child && (child.Plans.length > 0 || child["Node Type"] !== "Unknown")) {
-                                if (result["Node Type"] === "Generic Node") result["Node Type"] = key;
+                                if (result["Node Type"] === "Generic Node") result["Node Type"] = k;
                                 result.Plans.push(child);
                             }
+                        });
+                    } else {
+                        var child = normalizeMySQL(node[k]);
+                        if (child && (child.Plans.length > 0 || child["Node Type"] !== "Unknown")) {
+                            if (result["Node Type"] === "Generic Node") result["Node Type"] = k;
+                            result.Plans.push(child);
                         }
                     }
-                });
-            }
-
-            // 清理空的 Generic 节点
-            if (result["Node Type"] === "Generic Node" && result.Plans.length === 0) {
-                 return null; 
-            }
-
-            return result;
+                }
+            });
         }
 
-        // --- B. D3.js 绘图逻辑 (紧凑布局) ---
-        window.renderGraph = function(jsonStr) {
-            try {
-                if (typeof d3 === 'undefined') { console.error("D3 missing"); return; }
+        if (result["Node Type"] === "Generic Node" && result.Plans.length === 0) {
+            return null;
+        }
 
-                let rawData = JSON.parse(jsonStr);
-                if(Array.isArray(rawData)) rawData = rawData[0];
-                
-                let rootData = normalizeMySQL(rawData);
-                if (!rootData) throw new Error("Parser failed to normalize data structure.");
-
-                const container = document.getElementById('vex-canvas-area');
-                const width = container.clientWidth || 800; 
-                const height = container.clientHeight || 600; 
-
-                container.innerHTML = ''; 
-
-                const svg = d3.select("#vex-canvas-area").append("svg")
-                    .attr("width", "100%").attr("height", "100%")
-                    .attr("viewBox", [0, 0, width, height])
-                    .style("font-family", "'Segoe UI', Roboto, Helvetica, Arial, sans-serif")
-                    .style("background-color", "#fff");
-                
-                // 定义箭头
-                const defs = svg.append("defs");
-                const arrowPath = "M0,-3L6,0L0,3"; 
-                
-                defs.append("marker").attr("id", "arrow-gray").attr("viewBox", "0 -3 6 6").attr("refX", 5).attr("refY", 0).attr("markerWidth", 4).attr("markerHeight", 4).attr("orient", "auto-start-reverse").append("path").attr("d", arrowPath).attr("fill", "#bbb");
-                defs.append("marker").attr("id", "arrow-orange").attr("viewBox", "0 -3 6 6").attr("refX", 5).attr("refY", 0).attr("markerWidth", 4).attr("markerHeight", 4).attr("orient", "auto-start-reverse").append("path").attr("d", arrowPath).attr("fill", "#fb8c00");
-                defs.append("marker").attr("id", "arrow-blue").attr("viewBox", "0 -3 6 6").attr("refX", 5).attr("refY", 0).attr("markerWidth", 4).attr("markerHeight", 4).attr("orient", "auto-start-reverse").append("path").attr("d", arrowPath).attr("fill", "#2196f3");
-
-                const g = svg.append("g");
-                const zoom = d3.zoom().scaleExtent([0.1, 4]).on("zoom", (e) => g.attr("transform", e.transform));
-                svg.call(zoom);
-
-                const root = d3.hierarchy(rootData, d => d.Plans);
-                
-                // *** 核心布局优化: [35, 200] 紧凑模式 ***
-                const tree = d3.tree().nodeSize([35, 200]); 
-                tree(root);
-
-                const startX = 80;
-                const startY = height / 2;
-
-                const linkGen = d3.linkHorizontal()
-                    .x(d => d.y + startX)
-                    .y(d => d.x + startY);
-
-                // 绘制连线
-                g.selectAll(".vex-link")
-                    .data(root.links())
-                    .join("path")
-                    .attr("class", "vex-link")
-                    .attr("fill", "none")
-                    .attr("stroke", d => {
-                        if (d.target.data["IsCTE"]) return "#fb8c00"; 
-                        if (d.target.data["IsSubPlan"]) return "#2196f3"; 
-                        return "#bbb"; 
-                    }) 
-                    .attr("stroke-width", d => d.target.data["IsCTE"] ? "1.5px" : "1px")
-                    .attr("stroke-dasharray", d => d.target.data["IsCTE"] || d.target.data["IsSubPlan"] ? "3, 2" : "none") 
-                    .attr("marker-start", d => {
-                        if (d.target.data["IsCTE"]) return "url(#arrow-orange)";
-                        if (d.target.data["IsSubPlan"]) return "url(#arrow-blue)";
-                        return "url(#arrow-gray)";
-                    })
-                    .attr("d", linkGen);
-
-                // 绘制节点组
-                const node = g.selectAll(".node")
-                    .data(root.descendants())
-                    .join("g")
-                    .attr("class", "node")
-                    .attr("cursor", "pointer")
-                    .attr("transform", d => `translate(${d.y + startX},${d.x + startY})`);
-
-                // 绘制圆点 (替代大卡片)
-                node.append("circle")
-                    .attr("r", 4.5) 
-                    .attr("fill", d => {
-                        if (d.data["IsCTE"]) return "#fff3e0"; 
-                        if (d.data["IsSubPlan"]) return "#e3f2fd"; 
-                        return "#e8f5e9"; 
-                    })
-                    .attr("stroke", d => {
-                        if (d.data["IsCTE"]) return "#ef6c00"; 
-                        if (d.data["IsSubPlan"]) return "#1565c0"; 
-                        return "#43a047"; 
-                    })
-                    .attr("stroke-width", 1.5)
-                    .on("mouseover", function(e, d) { d3.select(this).attr("r", 6).attr("stroke-width", 2); })
-                    .on("mouseout", function(e, d) { d3.select(this).attr("r", 4.5).attr("stroke-width", 1.5); })
-                    .on("click", function(e, d) {
-                        e.stopPropagation();
-                        showDetails(d);
-                        d3.selectAll("circle").attr("stroke-width", 1.5);
-                        d3.select(this).attr("stroke-width", 2.5).attr("stroke", "#2962ff");
-                    });
-
-                // 绘制标签
-                node.each(function(d) {
-                    const el = d3.select(this);
-                    const isLeaf = !d.children || d.children.length === 0;
-                    
-                    const textLabel = el.append("text")
-                        .attr("dy", isLeaf ? "3.5px" : "-8px") 
-                        .attr("dx", isLeaf ? "10px" : "0px")
-                        .attr("text-anchor", isLeaf ? "start" : "middle") 
-                        .style("font-size", "10px")
-                        .style("fill", "#333") 
-                        .style("font-weight", isLeaf ? "normal" : "600") 
-                        .style("pointer-events", "none") 
-                        .style("text-shadow", "0 1px 0 #fff, 1px 0 0 #fff, -1px 0 0 #fff, 0 -1px 0 #fff");
-
-                    let txt = d.data["Label"] || d.data["Node Type"];
-                    if (!d.data["Label"] && d.data["Relation Name"]) {
-                        txt += " " + d.data["Relation Name"];
-                    }
-                    
-                    if (d.data["IsCTE"]) {
-                        textLabel.style("fill", "#e65100").style("font-weight", "bold");
-                    }
-                    textLabel.text(txt);
-                });
-
-                // 详情面板
-                function showDetails(d) {
-                    let html = `<div style="margin-bottom:8px; padding-bottom:8px; border-bottom:1px solid #eee;">
-                                    <h3 style="margin:0;color:#2c3e50;font-size:12px;">${d.data["Node Type"]}</h3>
-                                    ${d.data["Relation Name"] ? `<div style="color:#7f8c8d;font-size:11px;">${d.data["Relation Name"]}</div>` : ''}
-                                </div>`;
-                    let props = {}; 
-                    if(d.data.Raw && d.data.Raw.table) Object.assign(props, d.data.Raw.table); 
-                    else Object.assign(props, d.data.Raw || {});
-                    
-                    const ignore = ["nested_loop", "table", "query_block", "Plans", "hash_join", "materialized_from_subquery", "ordering_operation", "grouping_operation", "duplicates_removal", "windowing_operation", "attached_subqueries"];
-                    ignore.forEach(k => delete props[k]);
-
-                    html += '<div style="display:grid; grid-template-columns: auto 1fr; gap: 4px 10px;">';
-                    for(let k in props) { 
-                        if(typeof props[k] !== 'object') {
-                            html += `<div style="color:#95a5a6;font-size:10px;text-align:right;">${k}:</div>`;
-                            html += `<div style="color:#34495e;font-size:10px;font-family:consolas,monospace;">${props[k]}</div>`;
-                        }
-                    }
-                    html += '</div>';
-                    document.getElementById('vex-details-panel').innerHTML = html;
-                }
-
-                // 自动缩放
-                setTimeout(() => { 
-                    const bounds = g.node().getBBox(); 
-                    if (bounds.width > 0) { 
-                        const scale = 0.9 / Math.max(bounds.width / width, bounds.height / height);
-                        const tX = width/2 - scale * (bounds.x + bounds.width/2);
-                        const tY = height/2 - scale * (bounds.y + bounds.height/2);
-                        svg.transition().duration(750)
-                           .call(zoom.transform, d3.zoomIdentity.translate(tX, tY).scale(scale)); 
-                    } 
-                }, 100);
-
-            } catch(e) { 
-                console.error(e); 
-                document.getElementById('vex-canvas-area').innerHTML = `<div style="color:red;padding:20px;">Error: ${e.message}</div>`;
-            }
-        };
+        return result;
     }
 
-    // ---------------------------------------------------------
-    // 2. 主窗口弹窗逻辑
-    // ---------------------------------------------------------
-    window.vexShowPopupGraph = function(jsonStr) {
-        if(document.getElementById('vex-overlay')) document.getElementById('vex-overlay').remove();
-        
-        const overlay = document.createElement('div');
+    function renderGraphInContainer(jsonStr, canvasEl, detailsEl, isDark) {
+        try {
+            if (typeof d3 === 'undefined') {
+                canvasEl.innerHTML = '<div style="color:#e74c3c;padding:20px;">Local D3 library is not loaded.</div>';
+                return;
+            }
+
+            var rawData = JSON.parse(jsonStr);
+            if (Array.isArray(rawData)) rawData = rawData[0];
+
+            var rootData = normalizeMySQL(rawData);
+            if (!rootData) throw new Error('Parser failed to normalize data structure.');
+
+            var width = canvasEl.clientWidth || 800;
+            var height = canvasEl.clientHeight || 600;
+
+            canvasEl.innerHTML = '';
+
+            var colors = isDark ? {
+                bg: '#1e2124',
+                link: '#6c757d',
+                cteLink: '#f89406',
+                subLink: '#4dabf7',
+                text: '#d7d7d7',
+                cteText: '#ffb74d',
+                halo: '0 1px 0 #1e2124, 1px 0 0 #1e2124, -1px 0 0 #1e2124, 0 -1px 0 #1e2124',
+                nodeFill: '#243b28',
+                nodeStroke: '#66bb6a',
+                cteFill: '#3b2b1a',
+                cteStroke: '#ffa726',
+                subFill: '#1c3144',
+                subStroke: '#42a5f5',
+                selectedStroke: '#64b5f6',
+                detailTitle: '#e6e6e6',
+                detailSub: '#9aa0a6',
+                detailKey: '#8b949e',
+                detailVal: '#d7d7d7',
+                detailDivider: '#363a42'
+            } : {
+                bg: '#ffffff',
+                link: '#bbbbbb',
+                cteLink: '#fb8c00',
+                subLink: '#2196f3',
+                text: '#333333',
+                cteText: '#e65100',
+                halo: '0 1px 0 #fff, 1px 0 0 #fff, -1px 0 0 #fff, 0 -1px 0 #fff',
+                nodeFill: '#e8f5e9',
+                nodeStroke: '#43a047',
+                cteFill: '#fff3e0',
+                cteStroke: '#ef6c00',
+                subFill: '#e3f2fd',
+                subStroke: '#1565c0',
+                selectedStroke: '#2962ff',
+                detailTitle: '#2c3e50',
+                detailSub: '#7f8c8d',
+                detailKey: '#7f8c8d',
+                detailVal: '#2c3e50',
+                detailDivider: '#eeeeee'
+            };
+
+            var svg = d3.select(canvasEl).append('svg')
+                .attr('width', '100%')
+                .attr('height', '100%')
+                .style('font-family', "'Roboto', sans-serif")
+                .style('background-color', colors.bg);
+
+            var defs = svg.append('defs');
+            var arrowPath = 'M0,-3L6,0L0,3';
+            [
+                { id: 'vex-arrow-gray', fill: colors.link },
+                { id: 'vex-arrow-orange', fill: colors.cteLink },
+                { id: 'vex-arrow-blue', fill: colors.subLink }
+            ].forEach(function (m) {
+                defs.append('marker')
+                    .attr('id', m.id)
+                    .attr('viewBox', '0 -3 6 6')
+                    .attr('refX', 5)
+                    .attr('refY', 0)
+                    .attr('markerWidth', 4)
+                    .attr('markerHeight', 4)
+                    .attr('orient', 'auto-start-reverse')
+                    .append('path')
+                    .attr('d', arrowPath)
+                    .attr('fill', m.fill);
+            });
+
+            var g = svg.append('g');
+            var zoom = d3.behavior.zoom()
+                .scaleExtent([0.1, 4])
+                .on('zoom', function () {
+                    g.attr('transform', 'translate(' + d3.event.translate + ')scale(' + d3.event.scale + ')');
+                });
+            svg.call(zoom);
+
+            var tree = d3.layout.tree()
+                .nodeSize([35, 200])
+                .children(function (d) {
+                    return d.Plans && d.Plans.length ? d.Plans : null;
+                });
+
+            var nodes = tree.nodes(rootData);
+            var links = tree.links(nodes);
+
+            var startX = 80;
+            var startY = height / 2;
+
+            var diagonal = d3.svg.diagonal()
+                .projection(function (d) {
+                    return [d.y + startX, d.x + startY];
+                });
+
+            g.selectAll('.vex-link')
+                .data(links)
+                .enter()
+                .append('path')
+                .attr('class', 'vex-link')
+                .attr('fill', 'none')
+                .attr('stroke', function (d) {
+                    if (d.target["IsCTE"]) return colors.cteLink;
+                    if (d.target["IsSubPlan"]) return colors.subLink;
+                    return colors.link;
+                })
+                .attr('stroke-width', function (d) {
+                    return d.target["IsCTE"] ? '1.5px' : '1px';
+                })
+                .attr('stroke-dasharray', function (d) {
+                    return (d.target["IsCTE"] || d.target["IsSubPlan"]) ? '3, 2' : 'none';
+                })
+                .attr('marker-start', function (d) {
+                    if (d.target["IsCTE"]) return 'url(#vex-arrow-orange)';
+                    if (d.target["IsSubPlan"]) return 'url(#vex-arrow-blue)';
+                    return 'url(#vex-arrow-gray)';
+                })
+                .attr('d', diagonal);
+
+            function getNodeStroke(d) {
+                if (d["IsCTE"]) return colors.cteStroke;
+                if (d["IsSubPlan"]) return colors.subStroke;
+                return colors.nodeStroke;
+            }
+
+            function showDetails(d) {
+                var html = '<div style="margin-bottom:8px; padding-bottom:8px; border-bottom:1px solid ' + colors.detailDivider + ';">' +
+                    '<div style="font-weight:600;color:' + colors.detailTitle + ';font-size:13px;">' + escapeHtml(d["Node Type"]) + '</div>' +
+                    (d["Relation Name"] ? '<div style="color:' + colors.detailSub + ';font-size:11px;margin-top:2px;">' + escapeHtml(d["Relation Name"]) + '</div>' : '') +
+                    '</div>';
+
+                var props = {};
+                if (d.Raw && d.Raw.table) {
+                    Object.assign(props, d.Raw.table);
+                } else {
+                    Object.assign(props, d.Raw || {});
+                }
+
+                var ignore = [
+                    'nested_loop', 'table', 'query_block', 'Plans', 'hash_join',
+                    'materialized_from_subquery', 'ordering_operation',
+                    'grouping_operation', 'duplicates_removal',
+                    'windowing_operation', 'attached_subqueries'
+                ];
+                ignore.forEach(function (k) { delete props[k]; });
+
+                html += '<div style="display:grid; grid-template-columns: auto 1fr; gap: 4px 10px;">';
+                for (var k in props) {
+                    if (Object.prototype.hasOwnProperty.call(props, k) && typeof props[k] !== 'object') {
+                        html += '<div style="color:' + colors.detailKey + ';font-size:11px;text-align:right;">' + escapeHtml(k) + ':</div>';
+                        html += '<div style="color:' + colors.detailVal + ';font-size:11px;font-family:\'Roboto Mono\',monospace;word-break:break-word;">' + escapeHtml(props[k]) + '</div>';
+                    }
+                }
+                html += '</div>';
+                detailsEl.innerHTML = html;
+            }
+
+            var node = g.selectAll('.node')
+                .data(nodes)
+                .enter()
+                .append('g')
+                .attr('class', 'node')
+                .attr('cursor', 'pointer')
+                .attr('transform', function (d) {
+                    return 'translate(' + (d.y + startX) + ',' + (d.x + startY) + ')';
+                });
+
+            var circles = node.append('circle')
+                .attr('r', 4.5)
+                .attr('fill', function (d) {
+                    if (d["IsCTE"]) return colors.cteFill;
+                    if (d["IsSubPlan"]) return colors.subFill;
+                    return colors.nodeFill;
+                })
+                .attr('stroke', getNodeStroke)
+                .attr('stroke-width', 1.5)
+                .on('mouseover', function () {
+                    d3.select(this).attr('r', 6).attr('stroke-width', 2);
+                })
+                .on('mouseout', function () {
+                    var el = d3.select(this);
+                    el.attr('r', 4.5).attr('stroke-width', el.classed('vex-selected') ? 2.5 : 1.5);
+                })
+                .on('click', function (d) {
+                    if (d3.event) d3.event.stopPropagation();
+                    showDetails(d);
+                    circles.classed('vex-selected', false)
+                        .attr('stroke-width', 1.5)
+                        .attr('stroke', getNodeStroke);
+                    d3.select(this)
+                        .classed('vex-selected', true)
+                        .attr('stroke-width', 2.5)
+                        .attr('stroke', colors.selectedStroke);
+                });
+
+            node.each(function (d) {
+                var el = d3.select(this);
+                var isLeaf = !d.children || d.children.length === 0;
+
+                var textLabel = el.append('text')
+                    .attr('dy', isLeaf ? '3.5px' : '-8px')
+                    .attr('dx', isLeaf ? '10px' : '0px')
+                    .attr('text-anchor', isLeaf ? 'start' : 'middle')
+                    .style('font-size', '11px')
+                    .style('fill', d["IsCTE"] ? colors.cteText : colors.text)
+                    .style('font-weight', (d["IsCTE"] || !isLeaf) ? '600' : 'normal')
+                    .style('pointer-events', 'none')
+                    .style('text-shadow', colors.halo);
+
+                var txt = d["Label"] || d["Node Type"];
+                if (!d["Label"] && d["Relation Name"]) {
+                    txt += ' ' + d["Relation Name"];
+                }
+                textLabel.text(txt);
+            });
+
+            setTimeout(function () {
+                var gNode = g.node();
+                if (!gNode) return;
+                var bounds = gNode.getBBox();
+                if (bounds.width > 0 && bounds.height > 0) {
+                    var scale = Math.min(2, 0.9 / Math.max(bounds.width / width, bounds.height / height));
+                    var tX = width / 2 - scale * (bounds.x + bounds.width / 2);
+                    var tY = height / 2 - scale * (bounds.y + bounds.height / 2);
+                    zoom.translate([tX, tY]).scale(scale);
+                    zoom.event(svg.transition().duration(450));
+                }
+            }, 50);
+        } catch (e) {
+            console.error(e);
+            canvasEl.innerHTML = '<div style="color:#e74c3c;padding:20px;">Error: ' + escapeHtml(e.message) + '</div>';
+        }
+    }
+
+    function vexShowPopupGraph(jsonStr) {
+        var existing = document.getElementById('vex-overlay');
+        if (existing) existing.remove();
+
+        var isDark = (typeof v_theme_type !== 'undefined' && v_theme_type === 'dark');
+        var ui = isDark ? {
+            modalBg: '#25282c',
+            modalBorder: '#484a55',
+            headBg: '#1e2124',
+            headBorder: '#363a42',
+            titleColor: '#d7d7d7',
+            badgeBg: '#243b28',
+            badgeColor: '#81c784',
+            closeColor: '#9aa0a6',
+            detailsBg: '#1b1d20',
+            detailsBorder: '#363a42',
+            detailsMuted: '#8b949e',
+            canvasBg: '#1e2124'
+        } : {
+            modalBg: '#ffffff',
+            modalBorder: '#d5d5d5',
+            headBg: '#f8f9fa',
+            headBorder: '#eeeeee',
+            titleColor: '#444444',
+            badgeBg: '#e8f5e9',
+            badgeColor: '#2e7d32',
+            closeColor: '#999999',
+            detailsBg: '#fafafa',
+            detailsBorder: '#f0f0f0',
+            detailsMuted: '#aaaaaa',
+            canvasBg: '#ffffff'
+        };
+
+        var overlay = document.createElement('div');
         overlay.id = 'vex-overlay';
-        overlay.style.cssText = "position: fixed; top: 0; left: 0; width: 100vw; height: 100vh; background: rgba(0,0,0,0.5); z-index: 999999; display: flex; justify-content: center; align-items: center; backdrop-filter: blur(2px);";
-        
-        overlay.innerHTML = `
-            <div id="vex-modal" style="width: 90%; height: 90%; background: #fff; border-radius: 6px; box-shadow: 0 10px 30px rgba(0,0,0,0.2); display: flex; flex-direction: column; overflow: hidden; font-family: 'Segoe UI', sans-serif;">
-                <div class="vex-modal-head" style="padding: 0 15px; height: 45px; background: #f8f9fa; border-bottom: 1px solid #eee; display: flex; justify-content: space-between; align-items: center;">
-                    <div style="display:flex;align-items:center;gap:10px;">
-                        <span style="font-weight: 600; color: #444; font-size: 12px;">Graphical Explain</span>
-                        <span style="background:#e8f5e9;color:#2e7d32;padding:2px 6px;border-radius:4px;font-size:10px;">Compact</span>
-                    </div>
-                    <button style="border:none;background:none;font-size:22px;color:#999;cursor:pointer;line-height:1;" onclick="document.getElementById('vex-overlay').remove()">×</button>
-                </div>
-                <div class="vex-modal-body" style="flex: 1; overflow: hidden; position: relative;"></div>
-            </div>`;
-        
+        overlay.style.cssText = 'position: fixed; top: 0; left: 0; width: 100vw; height: 100vh; background: rgba(0,0,0,0.55); z-index: 999999; display: flex; justify-content: center; align-items: center;';
+
+        overlay.innerHTML =
+            '<div id="vex-modal" style="width: 90%; height: 90%; background: ' + ui.modalBg + '; border: 1px solid ' + ui.modalBorder + '; border-radius: 6px; box-shadow: 0 10px 30px rgba(0,0,0,0.25); display: flex; flex-direction: column; overflow: hidden; font-family: \'Roboto\', sans-serif;">' +
+                '<div class="vex-modal-head" style="padding: 0 15px; height: 42px; background: ' + ui.headBg + '; border-bottom: 1px solid ' + ui.headBorder + '; display: flex; justify-content: space-between; align-items: center;">' +
+                    '<div style="display:flex;align-items:center;gap:10px;">' +
+                        '<span style="font-weight: 600; color: ' + ui.titleColor + '; font-size: 13px;">Graphical Explain</span>' +
+                        '<span style="background:' + ui.badgeBg + ';color:' + ui.badgeColor + ';padding:2px 6px;border-radius:4px;font-size:10px;">Compact</span>' +
+                    '</div>' +
+                    '<button id="vex-close-btn" style="border:none;background:none;font-size:22px;color:' + ui.closeColor + ';cursor:pointer;line-height:1;">&times;</button>' +
+                '</div>' +
+                '<div class="vex-modal-body" style="flex: 1; overflow: hidden; display: flex; position: relative;">' +
+                    '<div id="vex-details-panel" style="width: 260px; border-right: 1px solid ' + ui.detailsBorder + '; padding: 15px; overflow-y: auto; background: ' + ui.detailsBg + '; font-size: 12px; z-index: 10; user-select: text;">' +
+                        '<div style="color:' + ui.detailsMuted + '; margin-top:40px; text-align:center; font-style:italic;">Select a node<br>to view details</div>' +
+                    '</div>' +
+                    '<div id="vex-canvas-area" style="flex: 1; background-color: ' + ui.canvasBg + '; cursor: grab; overflow: hidden;"></div>' +
+                '</div>' +
+            '</div>';
+
+        function closeModal() {
+            document.removeEventListener('keydown', onKeyDown);
+            if (overlay.parentNode) {
+                overlay.parentNode.removeChild(overlay);
+            }
+        }
+
+        function onKeyDown(e) {
+            if (e.key === 'Escape' || e.keyCode === 27) {
+                closeModal();
+            }
+        }
+
         document.body.appendChild(overlay);
-        overlay.onclick = (e)=>{ if(e.target===overlay) overlay.remove() };
-        document.onkeydown = (e)=>{ if(e.keyCode == 27) overlay.remove() };
+        document.addEventListener('keydown', onKeyDown);
+        overlay.addEventListener('click', function (e) {
+            if (e.target === overlay) closeModal();
+        });
+        var closeBtn = document.getElementById('vex-close-btn');
+        if (closeBtn) closeBtn.addEventListener('click', closeModal);
 
-        const iframeContainer = overlay.querySelector('.vex-modal-body');
-        const iframe = document.createElement('iframe');
-        iframe.style.cssText = "width: 100%; height: 100%; border: none; display: block;";
-        iframeContainer.appendChild(iframe);
-
-        const scriptContent = iframeScript.toString().match(/function[^{]+\{([\s\S]*)\}$/)[1];
-
-        const iframeDocContent = `
-            <!DOCTYPE html>
-            <html lang="en">
-            <head>
-                <meta charset="UTF-8">
-                <script src="https://cdn.jsdelivr.net/npm/d3@7"></script>
-                <style>
-                    body { margin: 0; padding: 0; height: 100vh; display: flex; overflow: hidden; font-family: 'Segoe UI', sans-serif; }
-                    .vex-details { width: 260px; border-right: 1px solid #f0f0f0; padding: 15px; overflow-y: auto; background: #fafafa; font-size: 12px; z-index: 10; box-shadow: 2px 0 5px rgba(0,0,0,0.02); }
-                    .vex-canvas { flex: 1; background-color: #fff; cursor: grab; }
-                    .vex-canvas:active { cursor: grabbing; }
-                    ::-webkit-scrollbar { width: 6px; height: 6px; }
-                    ::-webkit-scrollbar-track { background: #f1f1f1; }
-                    ::-webkit-scrollbar-thumb { background: #ccc; border-radius: 3px; }
-                </style>
-            </head>
-            <body>
-                <div class="vex-details" id="vex-details-panel">
-                    <div style="color:#aaa; margin-top:40px; text-align:center; font-style:italic;">Select a node<br>to view details</div>
-                </div>
-                <div class="vex-canvas" id="vex-canvas-area"></div>
-                <script>
-                    ${scriptContent}
-                    const checkD3 = setInterval(() => {
-                        if (typeof d3 !== 'undefined') { clearInterval(checkD3); renderGraph(${JSON.stringify(jsonStr)}); }
-                    }, 100);
-                </script>
-            </body>
-            </html>
-        `;
-
-        const doc = iframe.contentWindow.document;
-        doc.open();
-        doc.write(iframeDocContent);
-        doc.close();
-    };
-
-})();
-
-// =========================================================
-// 3. 全局 Helper (Explain 文本模式 & 请求逻辑)
-// =========================================================
-
-// --- CSS for List View (Main Window) ---
-(function(){
-    const LIST_CSS = `
-        .mysql-vex-scope .explain-wrapper { 
-            background-color: #ffffff; 
-            flex: 1; 
-            overflow: auto; 
-            /* 1. 改为 UI 字体 + 弹性单位 */
-            font-family: "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-            font-size: 0.9em; 
-            padding: 0px; 
-            color: #000; 
-            display: flex; 
-            flex-direction: column; 
-        }
-    
-        .mysql-vex-scope .explain-row { 
-            display: flex; 
-            /* 2. 行高保持相对比例 */
-            line-height: 1.8; 
-            white-space: pre; 
-            position: relative; 
-            margin-bottom: 0px; 
-            width: 100%; 
-            box-sizing: border-box; 
-        }
-    
-        .mysql-vex-scope .explain-row:hover { outline: 1px solid #dbdbdb; z-index: 10; }
-    
-        /* 3. 强制对齐的行号样式 */
-        .mysql-vex-scope .row-idx { 
-            width: 2.5em; 
-            min-width: 2.5em; 
-            box-sizing: border-box; /* 关键 */
-            color: #000; 
-            text-align: right; 
-            padding-right: 0.5em; 
-            margin-right: 0.5em; 
-            user-select: none; 
-            flex-shrink: 0; 
-            border-right: 1px solid transparent;
-        }
-    
-        .mysql-vex-scope .row-content { 
-            flex: 1; 
-            padding-right: 10px; 
-            display: flex; 
-            align-items: center; 
-            overflow: hidden; 
-        } 
-    
-        .mysql-vex-scope .keyword-op { color: #000; font-weight: normal; } 
-        .mysql-vex-scope .metric-info { color: #666; font-size: 0.9em; } 
-        .mysql-vex-scope .cte-row { font-weight: bold; border-bottom: 1px dashed #fadbd8; color: #e67e22 !important; }
-        
-        /* 工具栏保持相对单位 */
-        .mysql-vex-scope .vex-toolbar { display: inline-block; vertical-align: middle; padding-left: 0.5em; margin: 0.5em 0; }
-        .mysql-vex-scope .vex-action-btn { width: 2em; height: 2em; display: inline-block; text-align: center; line-height: 2em; margin-right: 0.5em; cursor: pointer; color: #000; border-radius: 3px; }
-        .mysql-vex-scope .vex-action-btn:hover { background-color: #eee; }
-    
-        /* 4. 树形结构的箭头和点也改为 em */
-        .mysql-vex-scope .vex-tree-arrow { 
-            cursor: pointer; 
-            margin-right: 0.2em; 
-            color: #000; 
-            font-size: 1em; 
-            width: 1.5em; 
-            display: inline-block; 
-            text-align: center; 
-        }
-        .mysql-vex-scope .vex-leaf-dot { 
-            display: inline-block; 
-            width: 1.5em; 
-            text-align: center; 
-            margin-right: 0.2em; 
-            color: #ccc; 
-            font-size: 1em; 
-        }
-    `;
-    var existingStyle = document.getElementById('vex-list-style');
-    if (existingStyle) existingStyle.remove();
-    var s = document.createElement('style');
-    s.id = 'vex-list-style';
-    s.innerHTML = LIST_CSS;
-    document.head.appendChild(s);
-})();
-
-// =========================================================
-// 3. Main Logic
-// =========================================================
-
-window.getExplainMysql = function(p_mode) {
-    // Get the current tab tab
-    var v_tag = v_connTabControl.selectedTab.tag.tabControl.selectedTab.tag;
-
-    // Optimization tips
-    if (!v_tag || !v_tag.div_explain) {
-        showAlert('The Explain feature is only available in the Query window, and charts cannot be displayed in the Console console.');
-        return; 
+        var detailsEl = document.getElementById('vex-details-panel');
+        var canvasEl = document.getElementById('vex-canvas-area');
+        renderGraphInContainer(jsonStr, canvasEl, detailsEl, isDark);
     }
 
-    var v_editor = v_tag.editor;
-    var v_query = v_editor.getSelectedText();
-    if (v_query.trim() == '') v_query = v_editor.getValue();
-    if (v_query.trim() == '') { showAlert('Please provide a string.'); return; }
+    function vexRequestJSON() {
+        var v_editor = v_connTabControl.selectedTab.tag.tabControl.selectedTab.tag.editor;
+        var v_query = v_editor.getSelectedText();
+        if (v_query.trim() == '') v_query = v_editor.getValue();
+        if (v_query.trim() == '') return;
 
-    if (p_mode == 0) v_query = 'EXPLAIN FORMAT=TREE ' + v_query; 
-    else if (p_mode == 1) v_query = 'EXPLAIN ANALYZE ' + v_query; 
+        var jsonQuery = 'EXPLAIN FORMAT=JSON ' + v_query.replace(/^explain\s+(format=tree\s+|analyze\s+)?/i, '');
 
-    querySQL(0, true, v_query, getExplainReturnMysql, true);
-};
+        querySQL(0, true, jsonQuery, function (p_data) {
+            if (!p_data.v_error) {
+                var rows = p_data.v_data.v_data;
+                var jsonStr = Array.isArray(rows) ? rows.map(function (r) { return Array.isArray(r) ? r[0] : r; }).join('') : '';
+                if (jsonStr.indexOf('{') > -1) jsonStr = jsonStr.substring(jsonStr.indexOf('{'));
+                if (jsonStr.lastIndexOf('}') > -1) jsonStr = jsonStr.substring(0, jsonStr.lastIndexOf('}') + 1);
 
-//window.getExplainMysql = function(p_mode) {
-//    var v_editor = v_connTabControl.selectedTab.tag.tabControl.selectedTab.tag.editor;
-//    var v_query = v_editor.getSelectedText();
-//    if (v_query.trim() == '') v_query = v_editor.getValue();
-//    if (v_query.trim() == '') { showAlert('Please provide a string.'); return; }
-
-//    if (p_mode == 0) v_query = 'EXPLAIN FORMAT=TREE ' + v_query; 
-//    else if (p_mode == 1) v_query = 'EXPLAIN ANALYZE ' + v_query; 
-
-//    querySQL(0, true, v_query, getExplainReturnMysql, true);
-//};
-
-window.getExplainReturnMysql = function(p_data) {
-    v_connTabControl.selectedTab.tag.tabControl.selectedTab.tag.selectExplainTabFunc();
-    var v_div_explain = v_connTabControl.selectedTab.tag.tabControl.selectedTab.tag.div_explain;
-
-    if (v_div_explain) {
-        v_div_explain.style.backgroundColor = "#ffffff";
-        v_div_explain.style.height = "100%";        
-        v_div_explain.style.minHeight = "";           
-        v_div_explain.style.overflow = "hidden";    
-        v_div_explain.style.display = "flex";        
-        v_div_explain.style.flexDirection = "column"; 
+                vexShowPopupGraph(jsonStr);
+            } else {
+                showAlert('Explain Error:<br>' + p_data.v_data.message);
+            }
+        }, true);
     }
 
-    if (p_data.v_error) {
-        v_div_explain.innerHTML = '<div class="error_text">' + p_data.v_data.message + '</div>';
-    } else {
-        v_div_explain.innerHTML = '';
-        v_div_explain.className = 'mysql-vex-scope';
-        var v_wrapper = document.createElement('div');
-        v_wrapper.className = 'explain-wrapper';
-
-        // Toolbar
-        var v_toolbar = document.createElement('div');
-        v_toolbar.className = 'vex-toolbar';
-        v_toolbar.style.width = '100%';
-        v_toolbar.innerHTML = `<div class="vex-action-btn" title="Text Format"><span class="glyphicon glyphicon-th-list"></span></div><div class="vex-action-btn" title="Visual Explain"><span class="glyphicon glyphicon-tree-deciduous"></span></div>`;
-        v_toolbar.querySelectorAll('.vex-action-btn')[1].onclick = function () { 
-            if (window.vexRequestJSON) { window.vexRequestJSON(); }
+    if (typeof window !== 'undefined') {
+        window.MySQLPlanNodes = MySQLPlanNodes;
+        window.getExplainMysql = getExplainMysql;
+        window.getExplainReturnMysql = getExplainReturnMysql;
+        window.normalizeMySQLPlan = normalizeMySQL;
+        window.vexShowPopupGraph = vexShowPopupGraph;
+        window.vexRequestJSON = vexRequestJSON;
+    }
+    if (typeof module !== 'undefined' && module.exports) {
+        module.exports = {
+            MySQLNodeExplain: MySQLNodeExplain,
+            MySQLPlanNodes: MySQLPlanNodes,
+            normalizeMySQL: normalizeMySQL
         };
-        v_wrapper.appendChild(v_toolbar);
-
-        var v_plan_container = document.createElement('div');
-        v_plan_container.style.cssText = "width: max-content; min-width: auto; display: flex; flex-direction: column; padding-right: 20px; box-sizing: border-box; margin: 0;";
-        v_wrapper.appendChild(v_plan_container);
-
-        var rows = p_data.v_data.v_data;
-        // Header
-        var v_header = document.createElement('div'); v_header.style.cssText = 'position:relative;display:flex;align-items:center;margin-bottom:5px;padding-bottom:5px;border-bottom:none;width:100%; box-sizing: border-box;';
-        
-        var v_sharp = document.createElement('div');
-        // 确保 # 号与行号完全对齐
-        v_sharp.style.cssText = `
-            width: 2.5em;
-            min-width: 2.5em;
-            box-sizing: border-box;
-            text-align: right;
-            padding-right: 0.5em;
-            margin-right: 0.5em;
-            flex-shrink: 0;
-            font-weight: 900;
-            color: #000;
-        `;
-        v_sharp.innerText = '#';
-        
-        var v_title = document.createElement('div'); 
-        v_title.style.cssText = 'flex:1;text-align:center;font-weight:bold;font-size:1.2em;font-family:"Segoe UI", Roboto, Helvetica, Arial, sans-serif;'; 
-        v_title.innerText = 'QUERY PLAN';
-        
-        v_header.appendChild(v_sharp); v_header.appendChild(v_title); v_plan_container.appendChild(v_header); 
-
-        function getMetricValue(line) {
-            var timeMatch = line.match(/actual time=[0-9\.]+\.\.([0-9\.]+)/);
-            if (timeMatch && timeMatch[1]) {
-                var loops = 1; var loopMatch = line.match(/loops=([0-9]+)/);
-                if (loopMatch) loops = parseInt(loopMatch[1]);
-                return parseFloat(timeMatch[1]) * loops;
-            }
-            var costM = line.match(/cost=[0-9\.]+\.\.([0-9\.]+)/) || line.match(/cost=([0-9\.]+)/);
-            if (costM) return parseFloat(costM[1]);
-            return 0;
-        }
-
-        var cleanRows = []; var maxMetricValue = 0;
-        if (rows && rows.length > 0) {
-            for (var k = 0; k < rows.length; k++) {
-                var item = rows[k]; var textBlock = Array.isArray(item) ? item[0] : item;
-                if (typeof textBlock === 'string') {
-                    var splitLines = textBlock.split(/\r?\n/);
-                    for (var j = 0; j < splitLines.length; j++) {
-                        var line = splitLines[j];
-                        if (line.trim() !== "") {
-                            var indent = line.search(/\S|$/); var content = line.trim().replace(/^->\s?/, ''); var val = getMetricValue(line);
-                            var isCTE = false; if (/^(Materialize\s+)?CTE\s+/i.test(content)) { indent = 0; isCTE = true; }
-                            if (val > maxMetricValue) maxMetricValue = val;
-                            cleanRows.push({ indent: indent, content: content, val: val, isCTE: isCTE });
-                        }
-                    }
-                } else { cleanRows.push({ indent: 0, content: String(textBlock), val: 0, isCTE: false }); }
-            }
-        }
-
-        if (cleanRows.length > 0) {
-            function formatContent(text) {
-                var keywords = ["Sort", "Limit", "Aggregate", "Gather", "Join", "Scan", "Seek", "Filter", "Table", "Index", "Hash", "Nested", "Loop", "Merge", "Materialize", "Group"];
-                var regex = new RegExp("\\b(" + keywords.join("|") + ")\\b", "g");
-                text = text.replace(regex, '<span class="keyword-op">$1</span>');
-                text = text.replace(/(\(cost=.*?\))/g, '<span class="metric-info">$1</span>');
-                text = text.replace(/(actual time=.*?)\s/g, '<span class="metric-info">$1 </span>');
-                return text;
-            }
-            for (var i = 0; i < cleanRows.length; i++) {
-                var rowObj = cleanRows[i]; var nextRow = cleanRows[i + 1]; var hasChildren = nextRow && (nextRow.indent > rowObj.indent);
-                
-                var v_rowDiv = document.createElement('div'); 
-                v_rowDiv.className = 'explain-row'; 
-                v_rowDiv.setAttribute('data-level', rowObj.indent);
-                
-                if (i === 0) { v_rowDiv.style.backgroundColor = '#ffeaea'; v_rowDiv.style.fontWeight = 'bold'; }
-                
-                // 渐变色
-                if (!rowObj.isCTE && maxMetricValue > 0 && rowObj.val > 0) {
-                    var ratio = rowObj.val / maxMetricValue; var deepStop = ratio * 3; if (deepStop < 0.5) deepStop = 0.5; if (deepStop > 3) deepStop = 3; var lightStop = ratio * 50;
-                    var deepColor = '#ff9090'; var lightColor = '#ffeaea'; var gradient = `linear-gradient(to right, ${deepColor} 0%, ${deepColor} ${deepStop}%, ${lightColor} ${deepStop}%, ${lightColor} ${lightStop}%, transparent ${lightStop}%)`;
-                    if (i === 0) v_rowDiv.style.background = `${gradient}, #ffeaea`; else v_rowDiv.style.background = gradient;
-                }
-                
-                var v_idxSpan = document.createElement('div'); 
-                v_idxSpan.className = 'row-idx'; 
-                v_idxSpan.innerText = (i + 1);
-                
-                var v_contentSpan = document.createElement('div'); 
-                v_contentSpan.className = 'row-content'; 
-                // 缩进优化：0.5em
-                v_contentSpan.style.paddingLeft = (rowObj.indent * 0.5) + 'em';
-                
-                // CTE 特殊处理
-                if (rowObj.isCTE) { 
-                    v_rowDiv.classList.add('cte-row');
-                    
-                    if (i > 0) { 
-                        v_rowDiv.style.marginTop = '15px'; 
-                        v_rowDiv.style.borderTop = '1px solid #f0f0f0'; 
-                        v_rowDiv.style.paddingTop = '5px'; 
-                    } 
-                    v_contentSpan.innerHTML = rowObj.content; 
-                } else { 
-                    var iconHtml = hasChildren ? `<span class="glyphicon glyphicon-circle-arrow-right vex-tree-arrow" onclick="window.vexToggleRow(this)"></span>` : `<span class="vex-leaf-dot">•</span>`; 
-                    v_contentSpan.innerHTML = iconHtml + formatContent(rowObj.content); 
-                }
-                
-                v_rowDiv.appendChild(v_idxSpan); v_rowDiv.appendChild(v_contentSpan); v_plan_container.appendChild(v_rowDiv);
-            }
-        } else { v_plan_container.innerHTML += '<div>No plan returned.</div>'; }
-        v_div_explain.appendChild(v_wrapper);
     }
-    refreshHeights();
-};
-
-window.vexRequestJSON = function() {
-    var v_editor = v_connTabControl.selectedTab.tag.tabControl.selectedTab.tag.editor;
-    var v_query = v_editor.getSelectedText();
-    if (v_query.trim() == '') v_query = v_editor.getValue();
-    if (v_query.trim() == '') return;
-    var jsonQuery = 'EXPLAIN FORMAT=JSON ' + v_query.replace(/^explain\s+(format=tree\s+|analyze\s+)?/i, '');
-    
-    querySQL(0, true, jsonQuery, function(p_data) {
-        if(!p_data.v_error) {
-            var rows = p_data.v_data.v_data;
-            var jsonStr = Array.isArray(rows) ? rows.map(r => Array.isArray(r) ? r[0] : r).join("") : "";
-            if (jsonStr.indexOf('{') > -1) jsonStr = jsonStr.substring(jsonStr.indexOf('{'));
-            if(jsonStr.lastIndexOf('}') > -1) jsonStr = jsonStr.substring(0, jsonStr.lastIndexOf('}') + 1);
-            
-            // 调用新的 Iframe 弹窗函数
-            window.vexShowPopupGraph(jsonStr);
-        } else {
-            alert("Explain Error:\n" + p_data.v_data.message);
-        }
-    }, true);
-};
-
-window.vexToggleRow = function(icon) {
-    var row = icon.closest('.explain-row');
-    var currentLevel = parseInt(row.getAttribute('data-level'));
-    var isExpanded = icon.classList.contains('glyphicon-circle-arrow-right');
-    
-    if (isExpanded) {
-        icon.classList.remove('glyphicon-circle-arrow-right'); icon.classList.add('glyphicon-circle-arrow-up');
-    } else {
-        icon.classList.remove('glyphicon-circle-arrow-up'); icon.classList.add('glyphicon-circle-arrow-right');
-    }
-
-    var nextRow = row.nextElementSibling;
-    while (nextRow) {
-        if (!nextRow.classList.contains('explain-row')) break;
-        var nextLevel = parseInt(nextRow.getAttribute('data-level'));
-        if (isNaN(nextLevel) || nextLevel <= currentLevel) break;
-        nextRow.style.display = isExpanded ? 'none' : 'flex';
-        nextRow = nextRow.nextElementSibling;
-    }
-};
-
-// ---------------------------------------------------------
-// 4. 按钮注入
-// ---------------------------------------------------------
-setInterval(function() {
-    try {
-        if (typeof v_connTabControl === 'undefined' || !v_connTabControl.selectedTab) return;
-        var connTag = v_connTabControl.selectedTab.tag;
-        if (!connTag || !connTag.selectedDBMS || String(connTag.selectedDBMS).toLowerCase().indexOf('mysql') === -1) return;
-        var tab = connTag.tabControl.selectedTab;
-        if (!tab) return;
-        if (document.getElementById('bt_mysql_explain_' + tab.id)) return;
-        var targetBtn = document.getElementById('bt_history_' + tab.id) || document.getElementById('bt_start_' + tab.id);
-        if (!targetBtn) return;
-        
-        var btnExplain = document.createElement('button');
-        btnExplain.id = 'bt_mysql_explain_' + tab.id;
-        btnExplain.className = 'dbms_object bt_icon_only'; 
-        btnExplain.style.cssText = 'display: inline-block; margin-left: 5px;';
-        btnExplain.title = 'Explain';
-        btnExplain.innerHTML = '<i class="fas fa-search fa-light"></i>';
-        btnExplain.onclick = function() { getExplainMysql(0); };
-        
-        var btnAnalyze = document.createElement('button');
-        btnAnalyze.id = 'bt_mysql_analyze_' + tab.id;
-        btnAnalyze.className = 'dbms_object bt_icon_only';
-        btnAnalyze.style.cssText = 'display: inline-block; margin-left: 5px;';
-        btnAnalyze.title = 'Explain Analyze';
-        btnAnalyze.innerHTML = '<i class="fas fa-search-plus fa-light"></i>';
-        btnAnalyze.onclick = function() { getExplainMysql(1); };
-        
-        if (targetBtn.nextSibling) {
-            targetBtn.parentNode.insertBefore(btnExplain, targetBtn.nextSibling);
-            targetBtn.parentNode.insertBefore(btnAnalyze, btnExplain.nextSibling);
-        } else {
-            targetBtn.parentNode.appendChild(btnExplain);
-            targetBtn.parentNode.appendChild(btnAnalyze);
-        }
-    } catch (e) { console.error(e); }
-}, 1000);
+})();

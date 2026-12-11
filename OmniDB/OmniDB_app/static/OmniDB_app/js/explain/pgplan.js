@@ -516,8 +516,8 @@ var PGPlan = React.createClass({
             var zoom = React.createElement(
                 'span',
                 null,
-                React.createElement('span', { className: 'glyphicon glyphicon-zoom-out explain-plan-view-switcher', onClick: self.zoomOut }),
-                React.createElement('span', { className: 'glyphicon glyphicon-zoom-in explain-plan-view-switcher', onClick: self.zoomIn })
+                React.createElement('span', { className: 'glyphicon glyphicon-zoom-out explain-plan-view-switcher', title: 'Zoom Out', onClick: self.zoomOut }),
+                React.createElement('span', { className: 'glyphicon glyphicon-zoom-in explain-plan-view-switcher', title: 'Zoom In', onClick: self.zoomIn })
             );
         } else {
             var zoom = null;
@@ -525,16 +525,21 @@ var PGPlan = React.createClass({
         return React.createElement(
             'div',
             { className: 'explain-plan-toolbar' },
-            React.createElement('span', { className: 'glyphicon glyphicon-th-list explain-plan-view-switcher', onClick: function () {
+            React.createElement('span', { className: 'glyphicon glyphicon-th-list explain-plan-view-switcher', title: 'Text Plan', onClick: function () {
                     self.switchView("plain");
                 } }),
-            React.createElement('span', { className: 'glyphicon glyphicon-tree-deciduous explain-plan-view-switcher', onClick: function () {
+            React.createElement('span', { className: 'glyphicon glyphicon-tree-deciduous explain-plan-view-switcher', title: 'Tree', onClick: function () {
                     self.switchView("tree");
                 } }),
-            React.createElement('span', { className: 'glyphicon glyphicon-tree-conifer explain-plan-view-switcher', onClick: function () {
+            React.createElement('span', { className: 'glyphicon glyphicon-tree-conifer explain-plan-view-switcher', title: 'Fixed-Depth Tree', onClick: function () {
                     self.switchView("tree", "conifer");
                 } }),
-            zoom
+            zoom,
+            self.props.onVisualExplain ? React.createElement('span', {
+                className: 'glyphicon glyphicon-new-window explain-plan-view-switcher',
+                title: 'Visual Explain (JSON Details)',
+                onClick: self.props.onVisualExplain
+            }) : null
         );
     },
 
@@ -612,9 +617,11 @@ var PGPlan = React.createClass({
                     ctes[node.cte_id] = node;
                 }
             });
+            var linked_ctes = {};
             nodes.forEach(function (node) {
                 // don't merge it to the above loop as CTE Scan can appear before CTE
-                if (node.parent_cte) {
+                if (node.parent_cte && ctes[node.parent_cte]) {
+                    linked_ctes[node.parent_cte] = true;
                     cte_links.push({
                         source: node,
                         target: ctes[node.parent_cte]
@@ -645,7 +652,7 @@ var PGPlan = React.createClass({
 
             nodeEnter.append("circle").attr("r", function (d) {
                 var ret = d.time_percentage ? d.time_percentage * 0.5 : d.cost_percentage * 0.5;
-                if (ret < 3) {
+                if (isNaN(ret) || ret < 3) {
                     return 3;
                 } else {
                     return ret;
@@ -688,7 +695,7 @@ var PGPlan = React.createClass({
 
             // remove initial CTE links
             d3.select(self.refs.treeMountPoint).selectAll("path.link").filter(function (d) {
-                return d.target.cte;
+                return d.target.cte && linked_ctes[d.target.cte_id];
             }).remove();
 
             // declare proper CTE links

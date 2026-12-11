@@ -88,6 +88,14 @@ function getQueryEditorValue() {
 		return v_connTabControl.selectedTab.tag.tabControl.selectedTab.tag.editor.getValue();
 }
 
+function runExplain(p_mode) {
+	if (v_connTabControl.selectedTab.tag.selectedDBMS == 'mysql') {
+		getExplainMysql(p_mode);
+	} else {
+		getExplain(p_mode);
+	}
+}
+
 function querySQL(p_mode,
 									p_all_data = false,
 									p_query = getQueryEditorValue(),

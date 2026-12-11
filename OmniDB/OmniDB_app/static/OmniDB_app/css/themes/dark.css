@@ -289,6 +289,15 @@ span.node_selected {
 .table-resultset, .explain-plan-toolbar, .dashboard_unit {
   color: #d7d7d7 !important;
 }
+.explain-plan-tree-node-text {
+  fill: #d7d7d7 !important;
+}
+.explain-plan-tree-link {
+  stroke: #9aa0a6 !important;
+}
+.explain-plan-cte-link {
+  stroke: #f89406 !important;
+}
 
 /*
 .div_alert_buttons button {
