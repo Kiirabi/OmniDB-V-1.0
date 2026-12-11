@@ -225,7 +225,63 @@ function checkQueryStatus(p_tab) {
 	}
 }
 
+function querySQLSilent(p_sql, p_virtual_tab_id, p_callback) {
+	if (typeof v_queryWebSocket === 'undefined' || !v_queryWebSocket || !v_connTabControl || !v_connTabControl.selectedTab) {
+		if (p_callback) p_callback({ v_error: true, v_data: { message: 'Query WebSocket unavailable.' } });
+		return;
+	}
+
+	var v_conn_tab = v_connTabControl.selectedTab;
+	var v_finished = false;
+	var v_timer = null;
+
+	function finish(p_data) {
+		if (v_finished) return;
+		v_finished = true;
+		if (v_timer) {
+			clearTimeout(v_timer);
+			v_timer = null;
+		}
+		if (p_callback) p_callback(p_data);
+	}
+
+	var v_message_data = {
+		v_sql_cmd: p_sql,
+		v_sql_save: '',
+		v_cmd_type: null,
+		v_db_index: v_conn_tab.tag.selectedDatabaseIndex,
+		v_conn_tab_id: v_conn_tab.id,
+		v_tab_id: p_virtual_tab_id,
+		v_tab_db_id: null,
+		v_mode: 0,
+		v_all_data: false,
+		v_log_query: false,
+		v_tab_title: '',
+		v_autocommit: true
+	};
+
+	var v_context = {
+		tab_tag: { tempData: [], mode: 'silent' },
+		acked: false,
+		silent_callback: finish
+	};
+
+	sendWebSocketMessage(v_queryWebSocket, v_queryRequestCodes.Query, v_message_data, false, v_context);
+
+	v_timer = setTimeout(function() {
+		finish({ v_error: true, v_data: { message: 'Timeout' } });
+	}, 10000);
+}
+
 function querySQLReturn(p_data,p_context) {
+
+	if (p_context && p_context.silent_callback) {
+		if (!p_data.v_error)
+			p_data.v_data.v_data = p_context.tab_tag.tempData;
+		p_context.tab_tag.tempData = [];
+		p_context.silent_callback(p_data);
+		return;
+	}
 
 	//Update tab_db_id if not null in response
 	if (p_data.v_data.v_inserted_id) {

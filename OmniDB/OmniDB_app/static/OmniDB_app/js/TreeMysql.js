@@ -1158,7 +1158,9 @@ function getPropertiesMysql(node) {
 /// </summary>
 function getPropertiesMysqlConfirm(node) {
     if (node.tag != undefined)
-        if (node.tag.type == 'table') {
+        if (node.tag.type == 'database') {
+            getDatabasePropertiesMysql(node.text);
+        } else if (node.tag.type == 'table') {
             getProperties('/get_properties_mysql/',
                 {
                     p_schema: node.parent.parent.text,
@@ -1199,6 +1201,109 @@ function getPropertiesMysqlConfirm(node) {
         for (var i = 0; i < v_connTabControl.tag.hooks.mysqlTreeNodeClick.length; i++)
             v_connTabControl.tag.hooks.mysqlTreeNodeClick[i](node);
     }
+}
+
+function getDatabasePropertiesMysql(p_db_name) {
+    if (!v_connTabControl || !v_connTabControl.selectedTab) return;
+    var v_conn_tab = v_connTabControl.selectedTab;
+    var v_tab_tag = v_conn_tab.tag;
+    if (!v_tab_tag) return;
+
+    if (v_tab_tag._mysqlDbPropsBusy) {
+        v_tab_tag._mysqlDbPropsPending = p_db_name;
+        return;
+    }
+    v_tab_tag._mysqlDbPropsBusy = true;
+    v_tab_tag._mysqlDbPropsPending = null;
+    if (v_tab_tag.divLoading) v_tab_tag.divLoading.style.display = 'block';
+
+    var v_db_clean = String(p_db_name).replace(/"/g, '');
+    var v_db_escaped = v_db_clean.replace(/'/g, "''");
+    var v_db_ident = '`' + v_db_clean.replace(/`/g, '``') + '`';
+    var v_virtual_tab_id = 'mysql_db_props_' + v_conn_tab.id;
+
+    var v_props_sql = [
+        'select s.schema_name as "Database",',
+        '       s.default_character_set_name as "Character Set",',
+        '       s.default_collation_name as "Collation",',
+        '       case',
+        "           when coalesce(t.total_bytes, 0) >= 1073741824 then concat(round(coalesce(t.total_bytes, 0) / 1073741824, 2), ' GB')",
+        "           when coalesce(t.total_bytes, 0) >= 1048576 then concat(round(coalesce(t.total_bytes, 0) / 1048576, 2), ' MB')",
+        "           when coalesce(t.total_bytes, 0) >= 1024 then concat(round(coalesce(t.total_bytes, 0) / 1024, 2), ' KB')",
+        "           else concat(coalesce(t.total_bytes, 0), ' B')",
+        '       end as "Size",',
+        '       case',
+        "           when coalesce(t.data_bytes, 0) >= 1073741824 then concat(round(coalesce(t.data_bytes, 0) / 1073741824, 2), ' GB')",
+        "           when coalesce(t.data_bytes, 0) >= 1048576 then concat(round(coalesce(t.data_bytes, 0) / 1048576, 2), ' MB')",
+        "           when coalesce(t.data_bytes, 0) >= 1024 then concat(round(coalesce(t.data_bytes, 0) / 1024, 2), ' KB')",
+        "           else concat(coalesce(t.data_bytes, 0), ' B')",
+        '       end as "Data Size",',
+        '       case',
+        "           when coalesce(t.index_bytes, 0) >= 1073741824 then concat(round(coalesce(t.index_bytes, 0) / 1073741824, 2), ' GB')",
+        "           when coalesce(t.index_bytes, 0) >= 1048576 then concat(round(coalesce(t.index_bytes, 0) / 1048576, 2), ' MB')",
+        "           when coalesce(t.index_bytes, 0) >= 1024 then concat(round(coalesce(t.index_bytes, 0) / 1024, 2), ' KB')",
+        "           else concat(coalesce(t.index_bytes, 0), ' B')",
+        '       end as "Index Size",',
+        '       coalesce(t.table_count, 0) as "Tables",',
+        '       coalesce(t.view_count, 0) as "Views",',
+        "       (select count(*) from information_schema.routines where routine_schema = s.schema_name and routine_type = 'FUNCTION') as \"Functions\",",
+        "       (select count(*) from information_schema.routines where routine_schema = s.schema_name and routine_type = 'PROCEDURE') as \"Procedures\",",
+        '       (select count(*) from information_schema.triggers where trigger_schema = s.schema_name) as "Triggers",',
+        '       (select count(*) from information_schema.events where event_schema = s.schema_name) as "Events"',
+        'from information_schema.schemata s',
+        'left join (',
+        '    select table_schema,',
+        "           sum(case when table_type = 'BASE TABLE' then 1 else 0 end) as table_count,",
+        "           sum(case when table_type = 'VIEW' then 1 else 0 end) as view_count,",
+        '           coalesce(sum(data_length), 0) as data_bytes,',
+        '           coalesce(sum(index_length), 0) as index_bytes,',
+        '           coalesce(sum(data_length), 0) + coalesce(sum(index_length), 0) as total_bytes',
+        '    from information_schema.tables',
+        "    where table_schema = '" + v_db_escaped + "'",
+        '    group by table_schema',
+        ') t on t.table_schema = s.schema_name',
+        "where s.schema_name = '" + v_db_escaped + "'"
+    ].join('\n');
+
+    function finishRequest() {
+        v_tab_tag._mysqlDbPropsBusy = false;
+        if (v_tab_tag._mysqlDbPropsPending != null) {
+            var v_next_db = v_tab_tag._mysqlDbPropsPending;
+            v_tab_tag._mysqlDbPropsPending = null;
+            getDatabasePropertiesMysql(v_next_db);
+        } else if (v_tab_tag.divLoading) {
+            v_tab_tag.divLoading.style.display = 'none';
+        }
+    }
+
+    querySQLSilent(v_props_sql, v_virtual_tab_id, function (p_props_ret) {
+        if (!p_props_ret.v_error && p_props_ret.v_data && p_props_ret.v_data.v_col_names && p_props_ret.v_data.v_data && p_props_ret.v_data.v_data.length > 0) {
+            var v_cols = p_props_ret.v_data.v_col_names;
+            var v_row = p_props_ret.v_data.v_data[0];
+            var v_props = [];
+            for (var i = 0; i < v_cols.length; i++) {
+                v_props.push([v_cols[i], v_row[i]]);
+            }
+            if (v_tab_tag.gridProperties) {
+                v_tab_tag.gridProperties.loadData(v_props);
+                v_tab_tag.gridPropertiesCleared = false;
+            }
+        }
+
+        querySQLSilent('SHOW CREATE DATABASE ' + v_db_ident, v_virtual_tab_id, function (p_ddl_ret) {
+            if (!p_ddl_ret.v_error && p_ddl_ret.v_data && p_ddl_ret.v_data.v_data && p_ddl_ret.v_data.v_data.length > 0) {
+                var v_ddl = p_ddl_ret.v_data.v_data[0][1] || '';
+                if (v_tab_tag.ddlEditor) {
+                    v_tab_tag.ddlEditor.setValue(v_ddl);
+                    v_tab_tag.ddlEditor.clearSelection();
+                    v_tab_tag.ddlEditor.gotoLine(0, 0, true);
+                }
+            } else if (v_tab_tag.ddlEditor) {
+                v_tab_tag.ddlEditor.setValue('');
+            }
+            finishRequest();
+        });
+    });
 }
 
 /// <summary>

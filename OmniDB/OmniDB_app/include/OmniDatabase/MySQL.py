@@ -1077,7 +1077,51 @@ WHERE condition
 ''')
 
     def GetProperties(self, p_schema, p_table, p_object, p_type):
-        if p_type == 'table':
+        if p_type == 'database':
+            v_db = p_object.replace("'", "''")
+            return self.v_connection.Query('''
+                select s.schema_name as "Database",
+                       s.default_character_set_name as "Character Set",
+                       s.default_collation_name as "Collation",
+                       case
+                           when coalesce(t.total_bytes, 0) >= 1073741824 then concat(round(coalesce(t.total_bytes, 0) / 1073741824, 2), ' GB')
+                           when coalesce(t.total_bytes, 0) >= 1048576 then concat(round(coalesce(t.total_bytes, 0) / 1048576, 2), ' MB')
+                           when coalesce(t.total_bytes, 0) >= 1024 then concat(round(coalesce(t.total_bytes, 0) / 1024, 2), ' KB')
+                           else concat(coalesce(t.total_bytes, 0), ' B')
+                       end as "Size",
+                       case
+                           when coalesce(t.data_bytes, 0) >= 1073741824 then concat(round(coalesce(t.data_bytes, 0) / 1073741824, 2), ' GB')
+                           when coalesce(t.data_bytes, 0) >= 1048576 then concat(round(coalesce(t.data_bytes, 0) / 1048576, 2), ' MB')
+                           when coalesce(t.data_bytes, 0) >= 1024 then concat(round(coalesce(t.data_bytes, 0) / 1024, 2), ' KB')
+                           else concat(coalesce(t.data_bytes, 0), ' B')
+                       end as "Data Size",
+                       case
+                           when coalesce(t.index_bytes, 0) >= 1073741824 then concat(round(coalesce(t.index_bytes, 0) / 1073741824, 2), ' GB')
+                           when coalesce(t.index_bytes, 0) >= 1048576 then concat(round(coalesce(t.index_bytes, 0) / 1048576, 2), ' MB')
+                           when coalesce(t.index_bytes, 0) >= 1024 then concat(round(coalesce(t.index_bytes, 0) / 1024, 2), ' KB')
+                           else concat(coalesce(t.index_bytes, 0), ' B')
+                       end as "Index Size",
+                       coalesce(t.table_count, 0) as "Tables",
+                       coalesce(t.view_count, 0) as "Views",
+                       (select count(*) from information_schema.routines where routine_schema = s.schema_name and routine_type = 'FUNCTION') as "Functions",
+                       (select count(*) from information_schema.routines where routine_schema = s.schema_name and routine_type = 'PROCEDURE') as "Procedures",
+                       (select count(*) from information_schema.triggers where trigger_schema = s.schema_name) as "Triggers",
+                       (select count(*) from information_schema.events where event_schema = s.schema_name) as "Events"
+                from information_schema.schemata s
+                left join (
+                    select table_schema,
+                           sum(case when table_type = 'BASE TABLE' then 1 else 0 end) as table_count,
+                           sum(case when table_type = 'VIEW' then 1 else 0 end) as view_count,
+                           coalesce(sum(data_length), 0) as data_bytes,
+                           coalesce(sum(index_length), 0) as index_bytes,
+                           coalesce(sum(data_length), 0) + coalesce(sum(index_length), 0) as total_bytes
+                    from information_schema.tables
+                    where table_schema = '{0}'
+                    group by table_schema
+                ) t on t.table_schema = s.schema_name
+                where s.schema_name = '{0}'
+            '''.format(v_db), True).Transpose('Property', 'Value')
+        elif p_type == 'table':
             return self.v_connection.Query('''
                 select table_schema as "Table Schema",
                        table_name as "Table Name",
@@ -1180,7 +1224,9 @@ WHERE condition
             return None
 
     def GetDDL(self, p_schema, p_table, p_object, p_type):
-        if p_type == 'function' or p_type == 'procedure':
+        if p_type == 'database':
+            return self.v_connection.Query('show create database `{0}`'.format(p_object.replace('`', '``')), True, True).Rows[0][1]
+        elif p_type == 'function' or p_type == 'procedure':
             return self.v_connection.Query('show create {0} {1}.{2}'.format(p_type, p_schema, p_object), True, True).Rows[0][2]
         else:
             return self.v_connection.Query('show create {0} {1}.{2}'.format(p_type, p_schema, p_object), True, True).Rows[0][1]
