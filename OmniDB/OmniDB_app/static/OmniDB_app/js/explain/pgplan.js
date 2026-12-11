@@ -247,6 +247,7 @@ var PGPlan = React.createClass({
             view: 'plain',
             subview: null,
             highlight: true,
+            zoom_scale: 1,
             viewport_size: {
                 width: 960,
                 height: 500
@@ -255,15 +256,74 @@ var PGPlan = React.createClass({
     },
 
     componentDidMount: function () {
+        this.bindResizeListener();
         if (this.state.view == "tree") {
             this.mountTree();
         }
     },
 
     componentDidUpdate: function () {
+        this.bindResizeListener();
         if (this.state.view == "tree") {
             this.mountTree();
         }
+    },
+
+    componentWillUnmount: function () {
+        this.unbindResizeListener();
+    },
+
+    bindResizeListener: function () {
+        var self = this;
+        if (typeof window === 'undefined') return;
+
+        if (!self._onWindowResize) {
+            self._onWindowResize = function () {
+                if (self.state.view !== "tree") return;
+                if (self._resizeTimer) clearTimeout(self._resizeTimer);
+                self._resizeTimer = setTimeout(function () {
+                    if (self.refs && self.refs.treeMountPoint) {
+                        var sc = self.refs.treeMountPoint.parentNode && self.refs.treeMountPoint.parentNode.parentNode;
+                        var w = sc ? sc.clientWidth : 0;
+                        var h = sc ? sc.clientHeight : 0;
+                        if (!self._lastContainerSize || self._lastContainerSize.w !== w || self._lastContainerSize.h !== h) {
+                            self.mountTree();
+                        }
+                    }
+                }, 80);
+            };
+            window.addEventListener('resize', self._onWindowResize);
+        }
+
+        if (typeof ResizeObserver !== 'undefined' && self.refs && self.refs.treeMountPoint) {
+            var scrollContainer = self.refs.treeMountPoint.parentNode && self.refs.treeMountPoint.parentNode.parentNode;
+            if (scrollContainer && self._observedContainer !== scrollContainer) {
+                if (self._resizeObserver) {
+                    self._resizeObserver.disconnect();
+                }
+                self._observedContainer = scrollContainer;
+                self._resizeObserver = new ResizeObserver(function () {
+                    if (self._onWindowResize) self._onWindowResize();
+                });
+                self._resizeObserver.observe(scrollContainer);
+            }
+        }
+    },
+
+    unbindResizeListener: function () {
+        if (this._resizeTimer) {
+            clearTimeout(this._resizeTimer);
+            this._resizeTimer = null;
+        }
+        if (this._onWindowResize && typeof window !== 'undefined') {
+            window.removeEventListener('resize', this._onWindowResize);
+            this._onWindowResize = null;
+        }
+        if (this._resizeObserver) {
+            this._resizeObserver.disconnect();
+            this._resizeObserver = null;
+        }
+        this._observedContainer = null;
     },
 
     componentWillReceiveProps: function (newprops) {
@@ -534,27 +594,30 @@ var PGPlan = React.createClass({
             React.createElement('span', { className: 'glyphicon glyphicon-tree-conifer explain-plan-view-switcher', title: 'Fixed-Depth Tree', onClick: function () {
                     self.switchView("tree", "conifer");
                 } }),
-            zoom,
-            self.props.onVisualExplain ? React.createElement('span', {
-                className: 'glyphicon glyphicon-new-window explain-plan-view-switcher',
-                title: 'Visual Explain (JSON Details)',
-                onClick: self.props.onVisualExplain
-            }) : null
+            zoom
         );
     },
 
     zoomIn: function () {
-        this.setState({ viewport_size: {
-                width: this.state.viewport_size.width + 100,
-                height: this.state.viewport_size.height + 200
-            } });
+        var nextScale = Math.min(3.0, Number(((this.state.zoom_scale || 1) * 1.25).toFixed(2)));
+        this.setState({
+            zoom_scale: nextScale,
+            viewport_size: {
+                width: Math.round(960 * nextScale),
+                height: Math.round(500 * nextScale)
+            }
+        });
     },
 
     zoomOut: function () {
-        this.setState({ viewport_size: {
-                width: this.state.viewport_size.width - 100,
-                height: this.state.viewport_size.height - 200
-            } });
+        var nextScale = Math.max(0.4, Number(((this.state.zoom_scale || 1) * 0.8).toFixed(2)));
+        this.setState({
+            zoom_scale: nextScale,
+            viewport_size: {
+                width: Math.round(960 * nextScale),
+                height: Math.round(500 * nextScale)
+            }
+        });
     },
 
     renderTree: function () {
@@ -569,19 +632,12 @@ var PGPlan = React.createClass({
 
     mountTree: function () {
         var self = this;
+        if (!this.refs || !this.refs.treeMountPoint || !this.state.data || !this.state.data.length) {
+            return;
+        }
         var treeData = [this.state.data[0]];
 
-        // Generate the tree diagram
-        var margin = { top: 20, right: 120, bottom: 20, left: 220 },
-            width = self.state.viewport_size.width - margin.right - margin.left,
-            height = self.state.viewport_size.height - margin.top - margin.bottom;
-
-        var i = 0;
-
-        var tree = d3.layout.cluster();
-
-        tree.size([height, width]).children(function (d) {
-            // filter out details records
+        var getChildren = function (d) {
             var kids = [];
             if (d.kids) {
                 d.kids.forEach(function (item) {
@@ -591,7 +647,58 @@ var PGPlan = React.createClass({
                 });
             }
             return kids;
-        });
+        };
+
+        var maxDepth = 0;
+        var leafCount = 0;
+        var measureTree = function (node, depth) {
+            if (depth > maxDepth) maxDepth = depth;
+            var children = getChildren(node);
+            if (!children.length) {
+                leafCount += 1;
+            } else {
+                children.forEach(function (child) {
+                    measureTree(child, depth + 1);
+                });
+            }
+        };
+        measureTree(treeData[0], 0);
+
+        var formatTreeLabel = function (d) {
+            var raw = (d.node_description || '').trim();
+            if (!d.parent) {
+                return raw.length > 34 ? raw.slice(0, 32) + '…' : raw;
+            }
+            if (!d.children || !d.children.length) {
+                return raw.length > 70 ? raw.slice(0, 68) + '…' : raw;
+            }
+            return raw.length > 30 ? raw.slice(0, 28) + '…' : raw;
+        };
+
+        var scrollContainer = this.refs.treeMountPoint.parentNode && this.refs.treeMountPoint.parentNode.parentNode;
+        var containerW = scrollContainer && scrollContainer.clientWidth ? scrollContainer.clientWidth : self.state.viewport_size.width;
+        var containerH = scrollContainer && scrollContainer.clientHeight ? scrollContainer.clientHeight : self.state.viewport_size.height;
+        self._lastContainerSize = { w: containerW, h: containerH };
+
+        var zoomScale = self.state.zoom_scale || 1;
+        var levelGap = Math.round(200 * zoomScale);
+        var rowGap = Math.round(44 * zoomScale);
+
+        var rootLabel = (treeData[0].node_description || '').trim();
+        var leftMargin = Math.min(260, Math.max(150, Math.min(rootLabel.length, 34) * 7 + 30));
+        var margin = { top: 30, right: 420, bottom: 30, left: leftMargin };
+
+        var availWidth = Math.max(400, containerW - margin.left - 120);
+        var availHeight = Math.max(300, containerH - margin.top - margin.bottom - 55);
+
+        var width = Math.max(availWidth, Math.max(1, maxDepth) * levelGap);
+        var height = Math.max(availHeight, Math.max(1, leafCount) * rowGap);
+
+        var i = 0;
+
+        var tree = d3.layout.cluster();
+
+        tree.size([height, width]).children(getChildren);
 
         var diagonal = d3.svg.diagonal().projection(function (d) {
             return [d.y, d.x];
@@ -632,7 +739,7 @@ var PGPlan = React.createClass({
             if (self.state.subview == "conifer") {
                 // Normalize for fixed-depth.
                 nodes.forEach(function (d) {
-                    d.y = d.depth * 180;
+                    d.y = d.depth * levelGap;
                 });
             }
 
@@ -650,13 +757,15 @@ var PGPlan = React.createClass({
                 return "translate(" + d.y + "," + d.x + ")";
             });
 
+            nodeEnter.append("title").text(function (d) {
+                var desc = (d.node_description || '').trim();
+                return d.node_details ? (desc + '\n' + d.node_details) : desc;
+            });
+
             nodeEnter.append("circle").attr("r", function (d) {
                 var ret = d.time_percentage ? d.time_percentage * 0.5 : d.cost_percentage * 0.5;
-                if (isNaN(ret) || ret < 3) {
-                    return 3;
-                } else {
-                    return ret;
-                }
+                d._r = (isNaN(ret) || ret < 3) ? 3 : Math.min(22, ret);
+                return d._r;
             }).attr("class", function (d) {
                 if (d.never_executed) {
                     return "explain-plan-tree-circle explain-plan-tree-circle-never-executed";
@@ -666,24 +775,27 @@ var PGPlan = React.createClass({
             });
 
             nodeEnter.append("text").attr("x", function (d) {
-                return d.children || d._children ? (d.value + 4) * -1 : d.value + 4;
-            }).attr("dy", function (d) {
-                if (!d.parent || !d.children) {
-                    return ".35em";
-                } else {
-                    return "1.5em";
+                if (!d.parent) {
+                    return -(d._r + 6);
                 }
+                if (!d.children || !d.children.length) {
+                    return d._r + 6;
+                }
+                return 0;
+            }).attr("dy", function (d) {
+                if (!d.parent || !d.children || !d.children.length) {
+                    return ".35em";
+                }
+                return d.depth % 2 === 0 ? (-(d._r + 7) + "px") : ((d._r + 14) + "px");
             }).attr("class", "explain-plan-tree-node-text").attr("text-anchor", function (d) {
                 if (!d.parent) {
                     return "end";
                 }
-                if (!d.children) {
+                if (!d.children || !d.children.length) {
                     return "start";
                 }
                 return "middle";
-            }).text(function (d) {
-                return d.node_description;
-            });
+            }).text(formatTreeLabel);
 
             // Declare the links…
             var link = svg.selectAll("path.link").data(links, function (d) {
@@ -708,11 +820,14 @@ var PGPlan = React.createClass({
                 return diagonal(d);
             });
 
+            var svgWidth = Math.max(availWidth + margin.left + 120, maxY + margin.left + margin.right);
+            var svgHeight = Math.max(availHeight + margin.top + margin.bottom, maxX + margin.top + margin.bottom + 40);
+
             // Adjust viewport size according to the built tree
-            d3.select(self.refs.treeMountPoint).selectAll("svg").attr("width", maxY + 1000).attr("height", maxX + 100);
+            d3.select(self.refs.treeMountPoint).selectAll("svg").attr("width", svgWidth).attr("height", svgHeight);
 
             // Adjust parent div height to display entire svg
-            d3.select(self.refs.treeMountPoint).attr("style", "height: " + (maxX + 100) + "px");
+            d3.select(self.refs.treeMountPoint).attr("style", "height: " + svgHeight + "px");
         }
     }
 });
